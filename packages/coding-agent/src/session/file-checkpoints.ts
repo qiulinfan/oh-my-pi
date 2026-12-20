@@ -33,7 +33,7 @@
 import type { Stats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { isUserRequestEntry } from "@oh-my-pi/pi-tui/chat/transcript-entry";
+import { isUserRequestEntry } from "./transcript/transcript-entry";
 import { isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { BlobStore } from "./blob-store";
 import type { SessionEntry } from "./session-entries";

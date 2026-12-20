@@ -21,7 +21,9 @@ import {
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { createRoot, type JSXNode, type KeyEvent, type UiNode } from "@oh-my-pi/pi-tui";
+import { bubbleKey, pathTo } from "@oh-my-pi/pi-tui/dispatch";
+import { initTheme } from "../src/ui/theme/service";
 import { getAgentDir, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 
 const UNLIMITED: FileCheckpointLimits = {
@@ -206,6 +208,15 @@ describe("file checkpoints", () => {
 	});
 });
 
+function findPicker(node: UiNode): UiNode {
+	if (node.kind === "picker") return node;
+	for (const child of node.children()) {
+		const found = findPicker(child);
+		if (found.kind === "picker") return found;
+	}
+	return node;
+}
+
 describe("rewind scope choice in /tree", () => {
 	type Answer = "Restore conversation only" | "Restore code only" | "Restore conversation and code";
 
@@ -215,39 +226,58 @@ describe("rewind scope choice in /tree", () => {
 		const { u2 } = await runTwoTurns(manager, toolSession(store));
 
 		const settled = Promise.withResolvers<void>();
-		const navigateTree = vi.fn(async () => ({ cancelled: false }));
+		// A conversation-only rewind ends at the navigation; a code restore reports through the status line.
+		const navigateTree = vi.fn(async () => {
+			if (answer === "Restore conversation only") queueMicrotask(() => settled.resolve());
+			return { cancelled: false };
+		});
 		const titles: string[] = [];
 		const showHookSelector = vi.fn(async (title: string) => {
 			titles.push(title);
 			return answer;
 		});
-		let selector: { handleInput(key: string): void } | undefined;
+		let view: UiNode | undefined;
 		const ctx = {
 			sessionManager: manager,
-			ui: { terminal: { rows: 40 }, setFocus: vi.fn(), requestRender: vi.fn(), requestComponentRender: vi.fn() },
-			editorContainer: { clear: vi.fn(), addChild: vi.fn() },
-			editor: { getText: () => "", setText: vi.fn(), setDraft: vi.fn(), onEscape: undefined },
+			settings: Settings.isolated(),
+			shell: { size: () => ({ columns: 120, rows: 40 }), focused: () => null },
+			showEditorAreaDialog: vi.fn((factory: () => JSXNode) => {
+				view = createRoot(() => factory() as UiNode);
+				return { node: view, closed: false, close: vi.fn() };
+			}),
+			composer: {
+				text: () => "",
+				richText: () => [],
+				pendingImages: [],
+				pendingImageLinks: [],
+				setDraft: vi.fn(),
+				setRichText: vi.fn(),
+				addKeyHandler: vi.fn(() => () => {}),
+			},
+			statusLine: { refresh: vi.fn() },
 			showStatus: vi.fn(() => settled.resolve()),
 			showError: vi.fn((message: string) => settled.reject(new Error(message))),
 			showWarning: vi.fn(),
 			showHookSelector,
-			keybindings: { getKeys: () => ["escape"] },
-			chatContainer: { addChild: vi.fn() },
-			statusContainer: { addChild: vi.fn(), disposeChildren: vi.fn() },
+			keybindings: { keysFor: () => ["escape"], matches: () => false },
+			showWorking: vi.fn(),
+			clearWorking: vi.fn(() => true),
+			maintenanceInterruptKey: () => "escape",
 			renderInitialMessages: vi.fn(async () => {}),
 			truncateTranscriptFromMessage: vi.fn(() => false),
 			reloadTodos: vi.fn(async () => {}),
-			session: { navigateTree, abortBranchSummary: vi.fn(), fileCheckpoints: store },
+			session: { navigateTree, isBusyForSnapshot: false, abortBranchSummary: vi.fn(), fileCheckpoints: store },
 		} as unknown as InteractiveModeContext;
 		const controller = new SelectorController(ctx);
-		controller.showSelector = create => {
-			selector = create(() => {}).component as { handleInput(key: string): void };
-		};
 
-		controller.showTreeSelector();
+		await controller.showTreeSelector();
 		// The leaf is turn 2's reply; one step up selects turn 2's user message.
-		selector!.handleInput("\x1b[A");
-		selector!.handleInput("\r");
+		const press = (key: KeyEvent) => {
+			if (!view) throw new Error("Expected tree selector to be shown");
+			bubbleKey(pathTo([view], findPicker(view)), key);
+		};
+		press({ id: "up", kind: "press", raw: "\x1b[A" });
+		press({ id: "enter", kind: "press", raw: "\r" });
 		await settled.promise;
 		return { navigateTree, titles, u2 };
 	}

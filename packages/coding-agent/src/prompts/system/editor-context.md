@@ -3,18 +3,18 @@ The user is working in an editor beside this chat, and this is where they last w
 
 File: {{path}}
 Caret: line {{line}}, column {{col}}
-{{#if selection}}
+{% if selection %}
 
 Selected text:
 <selection>
 {{selection}}
 </selection>
-{{/if}}
+{% endif %}
 
 Lines {{start}}-{{end}}, the caret's line marked with >:
 <excerpt>
-{{#each lines}}
-{{marker}}{{n}} | {{text}}
-{{/each}}
+{% for item in lines %}
+{{ item.marker }}{{ item.n }} | {{ item.text }}
+{% endfor %}
 </excerpt>
 </system-notice>

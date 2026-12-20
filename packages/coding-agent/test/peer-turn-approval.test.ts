@@ -16,7 +16,7 @@ import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-in
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { initTheme } from "../src/ui/theme/service";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 
 let tempDir: string;
@@ -24,7 +24,7 @@ let authStorage: AuthStorage;
 let session: AgentSession | undefined;
 
 beforeAll(async () => {
-	await initTheme(false);
+	initTheme();
 	tempDir = fs.mkdtempSync(path.join(os.tmpdir(), `pi-peer-turn-${Snowflake.next()}-`));
 	authStorage = await AuthStorage.create(path.join(tempDir, "auth.db"));
 	authStorage.keys.setRuntime("openai", "test-key");
@@ -72,7 +72,7 @@ async function createSession(
 		agentDir: tempDir,
 		modelRegistry: new ModelRegistry(authStorage),
 		sessionManager: SessionManager.inMemory(),
-		settings: Settings.isolated({ "async.enabled": false, "bash.autoBackground.enabled": false }),
+		settings: Settings.isolated(),
 		model: getBundledModel("openai", "gpt-4o-mini"),
 		hasUI: true,
 		disableExtensionDiscovery: true,
@@ -147,7 +147,9 @@ it("asks before the rest of the user's own turn runs a command once a peer's mes
 	await dialog;
 	await target.waitForIdle();
 	expect(asked).toHaveLength(1);
-	// The user's own command ran before the peer's message arrived; the one after it was asked about.
-	expect(toolOutputs(target)).toContain("before-peer");
+	// The user's own command was not asked about (the incoming message may background it, which upstream does
+	// to a running command); only the one after the peer's message was.
+	expect(asked[0]).toContain("after-peer");
+	expect(toolOutputs(target)).toMatch(/before-peer|backgrounded as sleep-1/);
 	expect(toolOutputs(target)).not.toContain("after-peer");
 });

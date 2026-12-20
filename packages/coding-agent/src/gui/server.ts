@@ -26,8 +26,7 @@ import index from "@oh-my-pi/gui/index.html";
 import { SUPPORTED_KINDS } from "@oh-my-pi/gui/kinds";
 import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { TspDocument } from "@oh-my-pi/pi-tui/native/apply";
-import { TERMINAL_MULTIPLEXER_ENV_KEYS } from "@oh-my-pi/pi-tui/terminal-multiplexer";
+import { TspDocument } from "@oh-my-pi/pi-wire/tsp-document";
 import { type FileLockHandle, isCompiledBinary, isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { getAgentDir, VERSION } from "@oh-my-pi/pi-utils/dirs";
 import { parseTspEditorContext, type TspFrame, type TspNode } from "@oh-my-pi/pi-wire";
@@ -70,8 +69,9 @@ import {
 	writeInstructions,
 	writeModelRole,
 } from "./settings-api";
-import { CLI_THINKING_LEVELS, type ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
-import { isWorkDetail, WORK_DETAIL_INFO, WORK_DETAILS, type WorkDetail } from "@oh-my-pi/pi-tui/chat/work-detail";
+import { CLI_THINKING_LEVELS } from "../thinking/cli-levels";
+import type { ConfiguredThinkingLevel } from "../utils/render-utils";
+import { isWorkDetail, WORK_DETAIL_INFO, WORK_DETAILS, type WorkDetail } from "../session/transcript/work-detail";
 
 /** No-project chats: each gets its own empty working directory here, and they share one session dir. */
 const CHATS_DIR = path.join(os.homedir(), ".omp", "chats");
@@ -115,7 +115,22 @@ const EOF_WAIT_MS = 250;
  * route it, its notifications and its pane options through the tmux of the shell `omp gui` ran in.
  */
 const HOST_TERMINAL_ENV_KEYS = [
-	...TERMINAL_MULTIPLEXER_ENV_KEYS,
+	// The variables omp classifies multiplexers by (herdr, tmux, screen, zellij, cmux, wmux, orca) and TERM.
+	"HERDR_ENV",
+	"HERDR_PANE_ID",
+	"HERDR_TAB_ID",
+	"HERDR_WORKSPACE_ID",
+	"TMUX",
+	"STY",
+	"ZELLIJ",
+	"CMUX_WORKSPACE_ID",
+	"CMUX_SURFACE_ID",
+	"CMUX_REMOTE_TRANSPORT",
+	"WMUX",
+	"WMUX_SURFACE_ID",
+	"ORCA_PANE_KEY",
+	"ORCA_WORKTREE_ID",
+	"TERM",
 	"TMUX_PANE",
 	"ZELLIJ_PANE_ID",
 	"ZELLIJ_SESSION_NAME",
@@ -487,7 +502,10 @@ class PtySession {
 	async #onExit(proc: TerminalProcess): Promise<void> {
 		this.info.exited = true;
 		this.info.busy = false;
-		const exit: ExitStatus = { code: proc.exitCode, signal: proc.signalCode };
+		const exit: ExitStatus = {
+			code: proc.exitCode,
+			signal: typeof proc.signalCode === "string" ? proc.signalCode : null,
+		};
 		this.info.exit = exit;
 		// Views offer Restore from the exit message, so it says whether there is anything to restore.
 		const restorable = await this.#host.exited(this).catch(err => {

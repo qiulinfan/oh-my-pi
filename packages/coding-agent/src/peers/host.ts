@@ -10,7 +10,7 @@
  * sender's qualified address, so it can never pass for the recipient's parent
  * (parent checks compare bare ids) and the reply goes back the same way.
  */
-import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
+import type { IrcMessage } from "../irc/irc-types";
 import { IrcBus, type IrcBusApi } from "../irc/bus";
 import type { AgentSession } from "../session/agent-session";
 import {

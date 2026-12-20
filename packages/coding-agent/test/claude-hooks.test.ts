@@ -143,6 +143,8 @@ describe("Claude Code hooks extension", () => {
 				getContextUsage: () => undefined,
 				compact: async () => {},
 				getSystemPrompt: () => [],
+				getSkills: () => [],
+				setSkillHidden: async () => {},
 			},
 			undefined,
 			options.ui === false ? undefined : ui,

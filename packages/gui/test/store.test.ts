@@ -7,7 +7,7 @@
  * must be reported so the view resyncs instead of drifting.
  */
 import { describe, expect, test } from "bun:test";
-import { TspDocument } from "@oh-my-pi/pi-tui/native/apply";
+import { TspDocument } from "@oh-my-pi/pi-wire/tsp-document";
 import type { TspFrame, TspNode, TspOp } from "@oh-my-pi/pi-wire";
 import { SurfaceStore } from "../src/store";
 

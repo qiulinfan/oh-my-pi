@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { getSettingDef } from "@oh-my-pi/pi-tui/overlays/settings-defs";
+import { getSettingDef } from "../src/config/settings-defs";
 import { createSettingsHost } from "../src/config/settings-ui";
 
 const NOTE = "Terminal only: omp gui draws its own and ignores it.";

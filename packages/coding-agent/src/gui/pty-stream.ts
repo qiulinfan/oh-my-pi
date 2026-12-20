@@ -6,7 +6,7 @@
  * such as the error it dies with. The splitter holds no session state, so its
  * recovery rules can be tested on their own.
  */
-import { sanitizeDisplayLines } from "@oh-my-pi/pi-tui/render";
+import { sanitizeDisplayLines } from "../utils/render-utils";
 
 const ESC = "\x1b";
 const BEL = "\x07";

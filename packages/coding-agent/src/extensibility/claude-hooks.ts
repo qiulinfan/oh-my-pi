@@ -11,9 +11,8 @@
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { replaceTabs } from "@oh-my-pi/pi-tui";
 import { isRecord, logger, procmgr, prompt, ptree, tryParseJson } from "@oh-my-pi/pi-utils";
-import { isProviderEnabled, isUserSourceEnabled } from "../capability";
+import { isProviderEnabled } from "../capability";
 import { readFile } from "../capability/fs";
 import { resolveClaudePaths } from "../config/claude-paths";
 import type { Settings } from "../config/settings";
@@ -22,6 +21,7 @@ import { type ClaudePluginRoot, listClaudePluginRoots } from "../discovery/helpe
 import { substitutePluginRoot } from "../discovery/substitute-plugin-root";
 import { NON_INTERACTIVE_ENV } from "../exec/non-interactive-env";
 import { formatApprovalArguments, requestApproval } from "../tools/approval";
+import { replaceTabs } from "../utils/text-width";
 import messageTemplate from "./claude-hooks-message.md" with { type: "text" };
 import { EXTENSION_HANDLER_TIMEOUT_MS, SESSION_SHUTDOWN_HANDLER_TIMEOUT_MS } from "./extensions/runner";
 import type { ExtensionContext, ExtensionFactory, ToolCallEventResult, ToolResultEvent } from "./extensions/types";
@@ -285,10 +285,7 @@ async function loadPluginHooks(cwd: string, home: string, config: ClaudeHookConf
 		config.warnings.push(`Claude Code plugins: ${error instanceof Error ? error.message : String(error)}`);
 		return;
 	}
-	// Same admission rule as the claude-plugins discovery provider.
-	const userEnabled = isUserSourceEnabled("claude-plugins") || isUserSourceEnabled("claude");
 	for (const root of roots) {
-		if (!userEnabled && root.scope !== "project" && root.origin === "claude") continue;
 		if (!(await legacyProviderAllowed(root.path, "other"))) continue;
 		const files = new Set([path.join(root.path, "hooks", "hooks.json")]);
 		const manifest = await readJsonObject(path.join(root.path, ".claude-plugin", "plugin.json"), config);
@@ -312,8 +309,7 @@ async function loadPluginHooks(cwd: string, home: string, config: ClaudeHookConf
 }
 
 /**
- * Load the Claude Code hooks that apply to `cwd`: `~/.claude/settings.json` when omp
- * reads `~/.claude` (the `claude` user source is opted in), the project's
+ * Load the Claude Code hooks that apply to `cwd`: the project's
  * `.claude/settings.json` and `.claude/settings.local.json`, and the hooks files of
  * Claude Code plugins omp discovers. Identical hooks declared in several settings
  * files run once; plugin hooks stay separate.
@@ -322,14 +318,12 @@ export async function loadClaudeHookConfig(cwd: string, home: string = os.homedi
 	const config: ClaudeHookConfig = { groups: new Map(), warnings: [], disabled: false };
 	if (isProviderEnabled("claude")) {
 		const userDir = resolveClaudePaths(home).configDir;
-		const userEnabled = isUserSourceEnabled("claude");
 		const files: string[] = [];
-		if (userEnabled) files.push(path.join(userDir, "settings.json"));
 		const projectDir = path.join(cwd, ".claude");
-		// A session started in the home directory must not read ~/.claude through the project path.
-		if (userEnabled || path.resolve(projectDir) !== path.resolve(userDir)) {
-			const projectFiles = [path.join(projectDir, "settings.json"), path.join(projectDir, "settings.local.json")];
-			for (const file of projectFiles) if (!files.includes(file)) files.push(file);
+		// omp no longer reads `~/.claude`: a session started in the home directory must not
+		// pick it up through the project path either.
+		if (path.resolve(projectDir) !== path.resolve(userDir)) {
+			files.push(path.join(projectDir, "settings.json"), path.join(projectDir, "settings.local.json"));
 		}
 		const seen = new Set<string>();
 		for (const file of files) {
@@ -804,9 +798,9 @@ export function createClaudeHooksExtension(options: ClaudeHooksExtensionOptions)
 						ctx.ui,
 						{ name: event.toolName, formatApprovalDetails: args => formatApprovalArguments(args) },
 						effectiveInput ?? input,
-						{ reason },
+						{ reason, broker: null },
 					);
-					if (answer === "deny") {
+					if (answer.answer === "deny") {
 						return { block: true, reason: hookMessage(label, "approval was denied by the user", reason) };
 					}
 				}

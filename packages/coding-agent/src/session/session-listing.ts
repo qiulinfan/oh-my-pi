@@ -2,8 +2,17 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { Message } from "@oh-my-pi/pi-ai";
-import { textContent } from "@oh-my-pi/pi-tui/chat/transcript-entry";
-import type { SessionListing } from "@oh-my-pi/pi-tui/overlays/session-selector";
+import { singleLine, stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
+import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
+import type { SessionListing } from "../modes/view-model/overlays/session-selector";
+import {
+	buildConversationTree,
+	type ConversationNode,
+	type ConversationPath,
+	type ConversationStep,
+	conversationStep,
+	recordText,
+} from "./conversation-tree";
 import { getArchivedSessionsDir, getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
 import { hasFsCode, isEacces, isEnoent, isEnotdir } from "@oh-my-pi/pi-utils/fs-error";
 import * as logger from "@oh-my-pi/pi-utils/logger";
@@ -11,12 +20,26 @@ import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { parseJsonlLenient } from "@oh-my-pi/pi-utils/stream";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
 import { hasRestorableTurn } from "./exit-diagnostics";
-import type { SessionEntry } from "./session-entries";
 import { EVAL_STATE_CONTEXT_TYPE } from "../eval/state";
+import {
+	parseSessionForkTrigger,
+	parseSessionClient,
+	type SessionEntry,
+	type SessionForkTrigger,
+	type SessionClient,
+	resolveSessionLeafId,
+} from "./session-entries";
 import { visitEntriesFromFile } from "./session-loader";
-import { computeDefaultSessionDir, sessionDirForCwd } from "./session-paths";
-import { FileSessionStorage, type SessionStorage, type SessionStorageStat } from "./session-storage";
+import { computeDefaultSessionDirAsync, sessionDirForCwd } from "./session-paths";
+import {
+	FileSessionStorage,
+	isSessionLeaseHeld,
+	type SessionStorage,
+	type SessionStorageStat,
+} from "./session-storage";
 import { listSessionTitles, lookupSessionTitle, recordSessionTitle, recordSessionTitles } from "./session-index";
+import { overlapsWindow, type TimeWindow } from "./time-window";
+import { fillIndexedSessionCwds } from "./transcript-index";
 
 /**
  * Coarse lifecycle status of a session, derived from its last persisted message.
@@ -41,8 +64,18 @@ export interface SessionInfo {
 	/** Working directory where the session was started. Empty string for old sessions. */
 	cwd: string;
 	title?: string;
+	/** Client other than the terminal that started the session (header `origin.client`); see {@link isForeignSession}. */
+	origin?: SessionClient;
 	/** Path to the parent session (if this session was forked). */
 	parentSessionPath?: string;
+	/** What created this session from its parent (header `forkTrigger`). */
+	forkTrigger?: SessionForkTrigger;
+	/** Id of the session a rewind, edit or retry branches off in the conversation (header `branchOf`). */
+	branchOf?: string;
+	/** One-line excerpt of the last prompt in the tail window, when a status scan read it. */
+	lastPrompt?: string;
+	/** One-line excerpt of the text the last prompt got back, when a status scan read it. */
+	lastReply?: string;
 	/** Id of the session whose conversation this one continues in a new file (header `continuationOf`). */
 	continuationOf?: string;
 	created: Date;
@@ -72,6 +105,12 @@ export interface SessionInfo {
 	 * Unlike {@link modified}, bookkeeping appended without a message (an exit record) leaves it.
 	 */
 	lastMessageAt?: Date;
+	/**
+	 * `provider/model` of the session's last persisted assistant reply. Unset
+	 * when the session never replied, when the listing read no tail window, or
+	 * when the reply lies outside it.
+	 */
+	model?: string;
 }
 
 export interface ResolvedSessionMatch {
@@ -99,16 +138,17 @@ const SESSION_LIST_MAX_WORKERS = 16;
 /**
  * Memoizes {@link scanSessionFile} results keyed by stat identity so listing
  * refreshes (resume picker opens, startup recent-sessions, cross-project
- * scans) skip the open+read+parse for unchanged files. The `statSync` still
+ * scans) skip the open+read+parse for unchanged files. The stat still
  * runs on every scan — it IS the invalidation check: a hit requires both
  * `mtimeMs` and `size` to match. This covers the two mutation paths:
  * - streaming appends grow `size` (and bump `mtimeMs`);
  * - `updateSessionTitle` rewrites the fixed-width title slot in place via
  *   `writeSync`, which leaves `size` unchanged but updates `mtimeMs`.
  * Negative results (unparseable files) are cached too, as `undefined` info.
- * Entries are small header objects, so a generous cap is cheap.
+ * Budget the retained metadata and text rather than a fixed number of paths:
+ * most rows are small, but first prompts and search excerpts vary in size.
  */
-const SESSION_SCAN_CACHE_MAX = 4096;
+const SESSION_SCAN_CACHE_BYTES = 96 * 1024 * 1024;
 
 interface SessionScanCacheEntry {
 	mtimeMs: number;
@@ -118,8 +158,25 @@ interface SessionScanCacheEntry {
 
 type SessionScanCache = LRUCache<string, SessionScanCacheEntry>;
 
+function createSessionScanCache(): SessionScanCache {
+	return new LRUCache({
+		maxSize: SESSION_SCAN_CACHE_BYTES,
+		sizeCalculation: ({ info }, key) => {
+			let chars = key.length;
+			if (info) {
+				chars += info.path.length + info.id.length + info.cwd.length + (info.title?.length ?? 0);
+				chars += (info.parentSessionPath?.length ?? 0) + (info.continuationOf?.length ?? 0);
+				chars += info.firstMessage.length + (info.lastPrompt?.length ?? 0) + (info.lastReply?.length ?? 0);
+				if (info.allMessagesText !== info.firstMessage) chars += info.allMessagesText.length;
+			}
+			// Approximate object, map, date and string overhead plus UTF-16 payloads.
+			return 512 + 2 * chars;
+		},
+	});
+}
+
 /** All {@link FileSessionStorage} instances view the same real filesystem, so they share one cache. */
-const fileSessionScanCache: SessionScanCache = new LRUCache({ max: SESSION_SCAN_CACHE_MAX });
+const fileSessionScanCache = createSessionScanCache();
 /** Other storages (in-memory test doubles) each carry their own cache to avoid cross-instance path collisions. */
 const kScanCache = Symbol("session-listing.scanCache");
 
@@ -130,13 +187,23 @@ interface StorageWithScanCache extends SessionStorage {
 function getSessionScanCache(storage: SessionStorage): SessionScanCache {
 	if (storage instanceof FileSessionStorage) return fileSessionScanCache;
 	const holder = storage as StorageWithScanCache;
-	if (!holder[kScanCache]) holder[kScanCache] = new LRUCache({ max: SESSION_SCAN_CACHE_MAX });
+	if (!holder[kScanCache]) holder[kScanCache] = createSessionScanCache();
 	return holder[kScanCache];
+}
+
+function validScanEntry(
+	cache: SessionScanCache,
+	key: string,
+	stat: SessionStorageStat,
+): SessionScanCacheEntry | undefined {
+	const cached = cache.get(key);
+	return cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size ? cached : undefined;
 }
 
 function sanitizeSessionName(value: string | undefined): string | undefined {
 	if (!value) return undefined;
-	const firstLine = value.split(/\r?\n/)[0] ?? "";
+	const newline = value.indexOf("\n");
+	const firstLine = newline < 0 ? value : value.slice(0, newline);
 	const stripped = firstLine.replace(/[\x00-\x1F\x7F]/g, "");
 	const trimmed = stripped.trim();
 	return trimmed.length > 0 ? trimmed : undefined;
@@ -175,19 +242,155 @@ export function sessionDisplayName(info: SessionInfo): string {
 	return `Untitled · ${time}`;
 }
 
+interface SessionTail {
+	status: SessionStatus;
+	model?: string;
+	lastPrompt?: string;
+	lastReply?: string;
+}
+
+/** Characters of the last prompt and reply a listing keeps: enough to tell sibling branches apart. */
+const LAST_EXCHANGE_CHARS = 240;
+
 /**
- * Derive a {@link SessionStatus}, and whether `omp --restore` would go on with a
- * turn, from a tail window of a session file. We classify the last `message` entry
- * by its role / stop reason; an aborted reply `omp --restore` would go on with (the
- * interrupted-turn record) counts as interrupted.
+ * The conversation tree of a fork family (`paths`: its sessions, root first, then oldest first), its leaves keyed
+ * by session path: each session's current path (branches abandoned inside a session stay out) merged by
+ * {@link buildConversationTree}. A session that cannot be read is left out.
  */
-function deriveTailState(suffix: string): Pick<SessionInfo, "status" | "restorable" | "lastMessageAt"> {
+export async function readFamilyTree(
+	paths: readonly string[],
+	storage: SessionStorage = new FileSessionStorage(),
+): Promise<ConversationNode | undefined> {
+	return buildConversationTree(await readSessionPaths(paths, storage));
+}
+
+/**
+ * The current path of each session in `paths` (the leaf a resume continues from, by the session manager's rule),
+ * keyed by session path, in order; a session that cannot be read is left out.
+ */
+export async function readSessionPaths(
+	paths: readonly string[],
+	storage: SessionStorage = new FileSessionStorage(),
+): Promise<ConversationPath[]> {
+	const read = await Promise.all(
+		paths.map(async (path): Promise<ConversationPath | undefined> => {
+			const ordered: SessionEntry[] = [];
+			try {
+				await visitEntriesFromFile(
+					path,
+					entry => {
+						if (entry.type !== "session") ordered.push(entry);
+					},
+					storage,
+				);
+			} catch (err) {
+				logger.debug("Family session unreadable", { path, error: String(err) });
+				return undefined;
+			}
+			// The leaf a resume continues from, by the same rule as the session manager's load.
+			const entries = new Map(ordered.map(entry => [entry.id, entry]));
+			const steps: ConversationStep[] = [];
+			for (let id = resolveSessionLeafId(ordered); id !== null && steps.length <= entries.size;) {
+				const entry = entries.get(id);
+				if (!entry) break;
+				steps.push(conversationStep(entry));
+				id = entry.parentId;
+			}
+			return { key: path, steps: steps.reverse() };
+		}),
+	);
+	return read.filter(path => path !== undefined);
+}
+
+/**
+ * Derive {@link SessionStatus}, the newest assistant reply's `provider/model`, and the last
+ * prompt with the text of its reply (each a {@link LAST_EXCHANGE_CHARS} excerpt) from
+ * a tail window of a session file. Entries are newline-terminated on write, so within
+ * the window only the first line can be a partial fragment — it fails to parse and is
+ * skipped. An assistant reply without an identity leaves the model unknown; nothing
+ * older stands in for it.
+ */
+function deriveSessionTail(suffix: string): SessionTail {
+	const tail: SessionTail = { status: "unknown" };
+	let statusFound = false;
+	let modelFound = false;
+	if (!suffix) return tail;
+	// Transcript text reaches the terminal row and the search haystack: strip controls
+	// whole (C1 and escape payloads included), not just C0 as sanitizeSessionName does.
+	const excerpt = (content: unknown): string | undefined => {
+		const text = singleLine(stripControl(recordText(content))).trim();
+		return text ? text.slice(0, LAST_EXCHANGE_CHARS) : undefined;
+	};
+	const lines = suffix.split("\n");
+	for (let i = lines.length - 1; i >= 0; i--) {
+		const line = lines[i];
+		// Every persisted entry is `JSON.stringify(obj)` → starts with `{`. This
+		// cheaply rejects blank lines and the leading partial fragment without
+		// attempting to parse a multi-KB tail of a truncated line.
+		if (line.charCodeAt(0) !== 123) continue;
+		// Past the newest reply only the last prompt (and a text reply, when the newest had none) is wanted:
+		// skip tool results and the like unparsed.
+		if (
+			modelFound &&
+			!line.includes('"role":"user"') &&
+			(tail.lastReply !== undefined || !line.includes('"role":"assistant"'))
+		)
+			continue;
+		let entry: { type?: string; message?: TailMessage };
+		try {
+			entry = JSON.parse(line);
+		} catch {
+			continue;
+		}
+		const message = entry.type === "message" ? entry.message : undefined;
+		if (!message) continue;
+		if (!statusFound) {
+			tail.status = statusFromTailMessage(message);
+			statusFound = true;
+		}
+		if (message.role === "user") {
+			tail.lastPrompt ??= excerpt(message.content);
+			if (tail.lastPrompt && modelFound) break;
+			continue;
+		}
+		if (message.role !== "assistant") continue;
+		// Only a reply to the last prompt: a pending prompt has none.
+		if (!tail.lastPrompt) tail.lastReply ??= excerpt(message.content);
+		if (modelFound) continue;
+		modelFound = true;
+		const { provider, model } = message;
+		if (typeof provider === "string" && provider && typeof model === "string" && model) {
+			const label = singleLine(stripControl(`${provider}/${model}`)).trim();
+			if (label) tail.model = label;
+		}
+		if (tail.lastPrompt) break;
+	}
+	return tail;
+}
+
+/** `tail` with what the fork's listings add to it: see {@link deriveRestoreState}. */
+function withRestoreState(
+	tail: SessionTail,
+	suffix: string,
+): SessionTail & Pick<SessionInfo, "restorable" | "lastMessageAt"> {
+	return { ...tail, ...deriveRestoreState(suffix, tail.status) };
+}
+
+/**
+ * Whether `omp --restore` would go on with a turn, and when the last message was written, from a
+ * tail window of a session file. An aborted reply `omp --restore` would go on with (the
+ * interrupted-turn record) counts the status as interrupted.
+ */
+function deriveRestoreState(
+	suffix: string,
+	status: SessionStatus,
+): Pick<SessionInfo, "status" | "restorable" | "lastMessageAt"> {
 	// Entries are newline-terminated on write, so within the window only the first
 	// line can be a partial fragment (for a file the window holds whole, it is the
 	// header). Drop it: a fragment can start at a nested object the lenient parser
 	// would take for an entry.
 	const firstLineEnd = suffix.indexOf("\n");
-	if (firstLineEnd === -1) return { status: "unknown" };
+	if (firstLineEnd === -1) return { status };
 	const entries = parseJsonlLenient<SessionEntry>(suffix.slice(firstLineEnd + 1));
 	for (let i = entries.length - 1; i >= 0; i--) {
 		const entry = entries[i]!;
@@ -198,7 +401,6 @@ function deriveTailState(suffix: string): Pick<SessionInfo, "status" | "restorab
 		} catch {
 			// A malformed entry leaves it unknown rather than dropping the session from the listing.
 		}
-		const status = statusFromTailMessage(entry.message);
 		const written = new Date(entry.timestamp);
 		return {
 			status: status === "aborted" && restorable ? "interrupted" : status,
@@ -206,12 +408,14 @@ function deriveTailState(suffix: string): Pick<SessionInfo, "status" | "restorab
 			lastMessageAt: Number.isNaN(written.getTime()) ? undefined : written,
 		};
 	}
-	return { status: "unknown" };
+	return { status };
 }
 
 interface TailMessage {
 	role?: string;
 	stopReason?: string;
+	provider?: string;
+	model?: string;
 	content?: unknown;
 }
 
@@ -342,6 +546,29 @@ function parseTurnLine(line: string): Message | undefined {
 	return role === "user" || role === "assistant" ? record.message : undefined;
 }
 
+/**
+ * The `/skill:<name> [args]` a user started with, from a persisted skill-prompt record; never the expanded
+ * SKILL.md body (#16502).
+ */
+function skillInvocation(entry: {
+	type?: unknown;
+	customType?: string;
+	attribution?: string;
+	details?: unknown;
+}): string | undefined {
+	return entry.type === "custom_message" ? titleTextFromSkillPrompt({ ...entry, role: "custom" }) : undefined;
+}
+
+/** {@link skillInvocation} of one transcript line. */
+function skillInvocationLine(line: string): string | undefined {
+	if (!line.includes('"skill-prompt"')) return undefined;
+	try {
+		return skillInvocation(JSON.parse(line));
+	} catch {
+		return undefined;
+	}
+}
+
 function extractFirstDisplayMessageFromPrefix(content: string): string | undefined {
 	let fallback: string | undefined;
 	let index = content.indexOf('"role"');
@@ -364,7 +591,10 @@ interface SessionListHeader {
 	id: string;
 	cwd?: string;
 	title?: string;
+	origin?: SessionClient;
 	parentSession?: string;
+	forkTrigger?: SessionForkTrigger;
+	branchOf?: string;
 	continuationOf?: string;
 	timestamp?: string;
 }
@@ -383,14 +613,23 @@ function sessionListHeaderFromRecord(
 		type: "session",
 		id: record.id,
 		cwd: typeof record.cwd === "string" ? record.cwd : undefined,
+		origin: parseSessionClient((record.origin as { client?: unknown } | null | undefined)?.client),
 		title:
 			titleOverride === null
 				? undefined
 				: (titleOverride ?? (typeof record.title === "string" ? record.title : undefined)),
 		parentSession: typeof record.parentSession === "string" ? record.parentSession : undefined,
+		forkTrigger: parseSessionForkTrigger(record.forkTrigger),
+		branchOf: typeof record.branchOf === "string" ? record.branchOf : undefined,
 		continuationOf: typeof record.continuationOf === "string" ? record.continuationOf : undefined,
 		timestamp: typeof record.timestamp === "string" ? record.timestamp : undefined,
 	};
+}
+
+/** The `client` of a header line's `origin` object, when it names one. */
+function headerOriginClient(line: string): string | undefined {
+	const originAt = line.indexOf('"origin"');
+	return originAt === -1 ? undefined : extractStringProperty(line, "client", originAt);
 }
 
 function parseSessionListHeaderLine(line: string, titleOverride?: string | null): SessionListHeader | undefined {
@@ -401,8 +640,11 @@ function parseSessionListHeaderLine(line: string, titleOverride?: string | null)
 		type: "session",
 		id,
 		cwd: extractStringProperty(line, "cwd"),
+		origin: parseSessionClient(headerOriginClient(line)),
 		title: titleOverride === null ? undefined : (titleOverride ?? extractStringProperty(line, "title")),
 		parentSession: extractStringProperty(line, "parentSession"),
+		forkTrigger: parseSessionForkTrigger(extractStringProperty(line, "forkTrigger")),
+		branchOf: extractStringProperty(line, "branchOf"),
 		continuationOf: extractStringProperty(line, "continuationOf"),
 		timestamp: extractStringProperty(line, "timestamp"),
 	};
@@ -443,6 +685,16 @@ function getSessionListWorkerCount(fileCount: number): number {
 	);
 }
 
+/** Header `origin` of a session file from its 4 KB prefix alone; undefined when it has none or cannot be read. */
+async function readSessionOrigin(file: string, storage: SessionStorage): Promise<SessionClient | undefined> {
+	try {
+		const [content] = await storage.readTextSlices(file, SESSION_LIST_PREFIX_BYTES, 0);
+		return parseSessionListHeader(content, parseJsonlLenient<Record<string, unknown>>(content))?.origin;
+	} catch {
+		return undefined;
+	}
+}
+
 /**
  * Scan a single session file into a {@link SessionInfo}. Reads the 4 KB
  * prefix, plus the 32 KB tail when `withStatus` is set; a record the windows
@@ -465,8 +717,8 @@ async function scanSessionFile(
 	// `withStatus` changes what a scan reads (tail window) and returns, so the
 	// two variants are cached under distinct keys.
 	const cacheKey = withStatus ? `s\0${file}` : `h\0${file}`;
-	const cached = cache.get(cacheKey);
-	if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+	const cached = validScanEntry(cache, cacheKey, stat);
+	if (cached) {
 		return cached.info ? { ...cached.info } : undefined;
 	}
 	try {
@@ -492,10 +744,22 @@ async function scanSessionFile(
 		let shortSummary: string | undefined;
 
 		for (let i = 1; i < entries.length; i++) {
-			const entry = entries[i] as { type?: string; message?: Message; shortSummary?: string };
+			const entry = entries[i] as {
+				type?: string;
+				message?: Message;
+				shortSummary?: string;
+				customType?: string;
+				attribution?: string;
+				details?: unknown;
+			};
 
 			if (entry.type === "compaction" && typeof entry.shortSummary === "string") {
 				shortSummary = entry.shortSummary;
+			}
+			const invocation = firstMessage ? undefined : skillInvocation(entry);
+			if (invocation) {
+				firstMessage = invocation;
+				allMessages.push(invocation);
 			}
 
 			if (entry.type === "message" && entry.message) {
@@ -503,7 +767,7 @@ async function scanSessionFile(
 				if (entry.message.role === "assistant") assistantTurns++;
 
 				if (entry.message.role === "user" || entry.message.role === "assistant") {
-					const messageText = textContent(entry.message.content, " ");
+					const messageText = recordText(entry.message.content);
 
 					if (messageText) {
 						allMessages.push(messageText);
@@ -523,37 +787,65 @@ async function scanSessionFile(
 		// window. Recover both in one line-boundary pass rather than trusting the gap.
 		let needPrompt = !firstMessage;
 		let needTurn = assistantTurns === 0;
-		if ((needPrompt || needTurn) && size > SESSION_LIST_PREFIX_BYTES && storage.scanLines) {
-			try {
-				await storage.scanLines(file, line => {
-					const message = parseTurnLine(line);
-					if (message?.role === "assistant" && needTurn) {
-						assistantTurns = 1;
-						needTurn = false;
-					} else if (message?.role === "user" && needPrompt) {
-						// Cap at what a prompt read from the prefix could hold.
-						const text = textContent(message.content, " ").slice(0, SESSION_LIST_PREFIX_BYTES);
-						if (text) {
-							firstMessage = text;
-							allMessages.unshift(text);
-							needPrompt = false;
-						}
+		if ((needPrompt || needTurn) && size > SESSION_LIST_PREFIX_BYTES) {
+			const recover = (line: string): boolean => {
+				// A skill-started session's first record holds the whole SKILL.md, past the prefix window.
+				const invocation = needPrompt ? skillInvocationLine(line) : undefined;
+				if (invocation) {
+					firstMessage = invocation;
+					allMessages.unshift(invocation);
+					needPrompt = false;
+					return !needTurn;
+				}
+				const message = parseTurnLine(line);
+				if (message?.role === "assistant" && needTurn) {
+					assistantTurns = 1;
+					needTurn = false;
+				} else if (message?.role === "user" && needPrompt) {
+					// Cap at what a prompt read from the prefix could hold.
+					const prompt = recordText(message.content);
+					// A substring can retain the whole backing string in the scan cache.
+					const text =
+						prompt.length <= SESSION_LIST_PREFIX_BYTES
+							? prompt
+							: Buffer.from(prompt.slice(0, SESSION_LIST_PREFIX_BYTES), "utf16le").toString("utf16le");
+					if (text) {
+						firstMessage = text;
+						allMessages.unshift(text);
+						needPrompt = false;
 					}
-					return !needPrompt && !needTurn;
-				});
-			} catch {
-				// Backend unreadable: keep the bounded-window evidence.
+				}
+				return !needPrompt && !needTurn;
+			};
+			if (withStatus && size <= SESSION_LIST_SUFFIX_BYTES) {
+				// The tail already holds the entire transcript, including the first
+				// prompt. A second open/line scan cannot uncover any more records.
+				if ((needPrompt && suffix.includes('"user"')) || (needTurn && suffix.includes('"assistant"'))) {
+					for (let start = 0; start < suffix.length;) {
+						const newline = suffix.indexOf("\n", start);
+						if (recover(newline < 0 ? suffix.slice(start) : suffix.slice(start, newline)) || newline < 0) break;
+						start = newline + 1;
+					}
+				}
+			} else if (storage.scanLines) {
+				try {
+					await storage.scanLines(file, recover);
+				} catch {
+					// Backend unreadable: keep the bounded-window evidence.
+				}
 			}
 		}
 		firstMessage ||= extractFirstDisplayMessageFromPrefix(content) ?? "";
 		const messageCount = Math.max(parsedMessageCount, countMessageMarkers(content));
-		const tail = withStatus ? deriveTailState(suffix) : undefined;
 		const info: SessionInfo = {
 			path: file,
 			id: header.id,
 			cwd: header.cwd ?? "",
+			origin: header.origin,
 			title: header.title ?? shortSummary,
 			parentSessionPath: header.parentSession,
+			forkTrigger: header.forkTrigger,
+			branchOf: header.branchOf,
 			continuationOf: header.continuationOf,
 			created: new Date(header.timestamp ?? ""),
 			modified: mtime,
@@ -562,9 +854,7 @@ async function scanSessionFile(
 			size,
 			firstMessage: firstMessage || "(no messages)",
 			allMessagesText: allMessages.length > 0 ? allMessages.join(" ") : firstMessage,
-			status: tail?.status,
-			restorable: tail?.restorable,
-			lastMessageAt: tail?.lastMessageAt,
+			...(withStatus ? withRestoreState(deriveSessionTail(suffix), suffix) : { status: undefined }),
 		};
 		// The cache keeps its own shallow copy; hits also hand out copies, so
 		// callers can never mutate the shared cached object.
@@ -575,21 +865,24 @@ async function scanSessionFile(
 	}
 }
 
-async function collectSessionsFromFileStride(
-	files: string[],
-	storage: SessionStorage,
-	startIndex: number,
-	stride: number,
-	withStatus: boolean,
-): Promise<SessionInfo[]> {
-	const sessions: SessionInfo[] = [];
-
-	for (let i = startIndex; i < files.length; i += stride) {
-		const session = await scanSessionFile(files[i], storage, withStatus);
-		if (session) sessions.push(session);
-	}
-
-	return sessions;
+/**
+ * `visit` applied to each of `files`, results in `files` order. Large lists
+ * are split across {@link getSessionListWorkerCount} interleaved workers.
+ */
+async function mapSessionFiles<F, T>(
+	files: readonly F[],
+	visit: (file: F) => Promise<T>,
+	start = 0,
+	end = files.length,
+): Promise<T[]> {
+	const workerCount = Math.min(end - start, getSessionListWorkerCount(files.length));
+	const results: T[] = [];
+	await Promise.all(
+		Array.from({ length: workerCount }, async (_, worker) => {
+			for (let i = start + worker; i < end; i += workerCount) results[i - start] = await visit(files[i]);
+		}),
+	);
+	return results;
 }
 
 async function collectSessionsFromFiles(
@@ -597,19 +890,8 @@ async function collectSessionsFromFiles(
 	storage: SessionStorage,
 	withStatus: boolean,
 ): Promise<SessionInfo[]> {
-	const workerCount = getSessionListWorkerCount(files.length);
-	const sessions =
-		workerCount === 1
-			? await collectSessionsFromFileStride(files, storage, 0, 1, withStatus)
-			: (
-					await Promise.all(
-						Array.from({ length: workerCount }, (_, workerIndex) =>
-							collectSessionsFromFileStride(files, storage, workerIndex, workerCount, withStatus),
-						),
-					)
-				).flat();
-
-	return sessions.sort(compareNewestFirst);
+	const sessions = await mapSessionFiles(files, file => scanSessionFile(file, storage, withStatus));
+	return sessions.filter(session => session !== undefined).sort(compareNewestFirst);
 }
 
 /** Newest `modified` first; ties break on `created`, then path, so every listing orders alike. */
@@ -722,11 +1004,11 @@ async function scanSessionDirReadOnly(
 }
 
 /**
- * List sessions in a resolved session directory (newest first), reading each
- * file's lifecycle {@link SessionStatus}.
+ * List the terminal's sessions in a resolved session directory (newest first),
+ * reading each file's lifecycle {@link SessionStatus}; {@link isForeignSession}s are skipped.
  */
-export function listSessions(sessionDir: string, storage: SessionStorage): Promise<SessionInfo[]> {
-	return scanSessionDir(sessionDir, storage, true);
+export async function listSessions(sessionDir: string, storage: SessionStorage): Promise<SessionInfo[]> {
+	return (await scanSessionDir(sessionDir, storage, true)).filter(session => !isForeignSession(session));
 }
 
 /**
@@ -770,9 +1052,17 @@ export async function listArchivedSessionIds(cwd?: string): Promise<string[]> {
 	return ids;
 }
 
-/** List all sessions across all project directories (newest first). */
+/** List the terminal's sessions across all project directories (newest first); see {@link isForeignSession}. */
 export async function listAllSessions(
 	storage: SessionStorage = new FileSessionStorage(),
+	sessionsRoot: string = getSessionsDir(),
+): Promise<SessionInfo[]> {
+	return (await scanAllSessions(storage, sessionsRoot)).filter(session => !isForeignSession(session));
+}
+
+/** Every session across all project directories (newest first), {@link isForeignSession}s included. */
+async function scanAllSessions(
+	storage: SessionStorage,
 	sessionsRoot: string = getSessionsDir(),
 ): Promise<SessionInfo[]> {
 	try {
@@ -782,6 +1072,16 @@ export async function listAllSessions(
 		return [];
 	}
 }
+
+/**
+ * True when another client started `session` (header `origin`, e.g. Chrome's side panel). Its sessions are that
+ * client's to resume: the terminal's picker, `--continue`, recent sessions and ACP listings skip them, while an
+ * explicit `--resume <id|path>` still opens one.
+ */
+export function isForeignSession(session: SessionInfo): boolean {
+	return session.origin !== undefined;
+}
+
 /**
  * True when a scanned session is a 0-turn stub with no display name: the tail
  * lifecycle shows no assistant activity (pending user-only or unscannable)
@@ -792,7 +1092,8 @@ export async function listAllSessions(
  * bounded windows plus the gap scan — not the 4 KB prefix alone — decide
  * answered-ness, so a transcript whose first assistant record starts past the
  * prefix is never elided. The picker and `--continue` skip these; every other
- * consumer (GC, ACP, `resolveResumableSession`) keeps the unfiltered scan.
+ * consumer (GC, ACP load/resume, `resolveResumableSession`) keeps the
+ * unfiltered scan; ACP `session/list` skips them too.
  */
 export function isEmptySession(session: SessionInfo): boolean {
 	if (session.status !== undefined && session.status !== "pending" && session.status !== "unknown") return false;
@@ -802,9 +1103,8 @@ export function isEmptySession(session: SessionInfo): boolean {
 	return true;
 }
 
-/** Picker-facing view of a session list: empties dropped, pinned sessions kept. */
-function filterSessionsForPicker(sessions: SessionInfo[], pinnedIds: ReadonlySet<string>): SessionInfo[] {
-	return sessions.filter(session => pinnedIds.has(session.id) || !isEmptySession(session));
+function visibleInPicker(session: SessionInfo, pinnedIds: ReadonlySet<string>): boolean {
+	return !isForeignSession(session) && (pinnedIds.has(session.id) || !isEmptySession(session));
 }
 
 /**
@@ -818,11 +1118,10 @@ export interface PickerListing extends SessionListing<SessionInfo> {
 
 /**
  * Resume-picker listing of `sessionDir` plus `siblingDirs` (the folder's
- * session directories in other worktrees). `sessions` holds the rows whose
- * title history.db indexes, built without reading a session file, so the
- * picker opens at once over thousands of sessions; `complete` settles with
- * the full scan, newest first, untitled empties dropped unless pinned. With
- * nothing indexed, `sessions` waits for the full scan.
+ * session directories in other worktrees). `sessions` holds validated cached
+ * rows plus rows from history.db's title index. When neither yields a row,
+ * scan newest files only until there is something to show. `complete` settles
+ * with every eligible session, newest first, unpinned empties dropped.
  */
 export async function listSessionsForPicker(
 	sessionDir: string,
@@ -836,7 +1135,18 @@ export async function listSessionsForPicker(
 	} catch {
 		return settledListing([]);
 	}
-	return pickerListing(files, storage, pinnedIds, () => collectSessionsFromFiles(files, storage, true));
+	return pickerListing(files, storage, pinnedIds);
+}
+
+/** Warm session mentions from indexed titles without recovering backups or opening transcripts. */
+export async function listIndexedSessions(sessionDir: string): Promise<SessionInfo[]> {
+	const titles = listSessionTitles();
+	if (titles.size === 0) return [];
+	const files = await Array.fromAsync(
+		new Bun.Glob("*.jsonl").scan({ cwd: sessionDir, absolute: true, followSymlinks: true }),
+	);
+	const titled = files.filter(file => titles.has(sessionIdFromSessionPath(file) ?? ""));
+	return indexedSessions(await statNewestFirst(titled), titles).sort(compareNewestFirst);
 }
 
 /** {@link listSessionsForPicker} across every project directory under `sessionsRoot`. */
@@ -851,11 +1161,7 @@ export async function listAllSessionsForPicker(
 	} catch {
 		return settledListing([]);
 	}
-	// Realpath dedupe costs a syscall per file, so only the full scan pays it;
-	// the indexed rows keep one row per session id instead.
-	return pickerListing(files, storage, pinnedIds, async () =>
-		collectSessionsFromFiles(await dedupeRealPaths(files), storage, true),
-	);
+	return pickerListing(files, storage, pinnedIds, true);
 }
 
 function settledListing(sessions: SessionInfo[]): PickerListing {
@@ -863,27 +1169,62 @@ function settledListing(sessions: SessionInfo[]): PickerListing {
 }
 
 /**
- * Two-pass listing over `files`: indexed-title rows now, `scan`'s rows later.
- * The full scan also syncs the index with the titles it read, so sessions
- * titled before the index existed pre-populate the next listing.
+ * Stat each file once. Collect all cache hits before reading any misses so
+ * a directory larger than the cache cannot evict its own hits mid-sweep.
+ * This also makes the real cached prompt and status searchable at open.
  */
 async function pickerListing(
 	files: readonly string[],
 	storage: SessionStorage,
 	pinnedIds: ReadonlySet<string>,
-	scan: () => Promise<SessionInfo[]>,
+	dedupeAliases = false,
 ): Promise<PickerListing> {
-	// The index is keyed by real session ids; in-memory test storages must not
-	// touch the process-wide history.db.
 	const useIndex = storage instanceof FileSessionStorage;
 	const titles = useIndex ? listSessionTitles() : new Map<string, string>();
-	const sessions = await indexedSessions(files, titles);
-	// Start the scan only now: its reads would otherwise queue ahead of the stats above.
-	const complete = scan().then(scanned => {
-		if (useIndex) indexScannedTitles(scanned, titles);
-		return filterSessionsForPicker(scanned, pinnedIds);
-	});
-	return sessions.length > 0 ? { sessions, complete } : settledListing(await complete);
+	const cache = getSessionScanCache(storage);
+	const visible: SessionInfo[] = [];
+	const missing: StatedSessionFile[] = [];
+	for (const entry of await statNewestFirst(files, storage, dedupeAliases)) {
+		const cached = validScanEntry(cache, `s\0${entry.file}`, entry.stat);
+		if (!cached) missing.push(entry);
+		else if (cached.info && visibleInPicker(cached.info, pinnedIds)) visible.push({ ...cached.info });
+	}
+
+	const finish = (): SessionInfo[] => {
+		visible.sort(compareNewestFirst);
+		if (useIndex) indexScannedTitles(visible, titles);
+		return visible;
+	};
+	const scan = async (start: number, end: number): Promise<void> => {
+		const rows = await mapSessionFiles(
+			missing,
+			({ file, stat }) => scanSessionFile(file, storage, true, stat),
+			start,
+			end,
+		);
+		for (const row of rows) {
+			if (row && visibleInPicker(row, pinnedIds)) visible.push(row);
+		}
+	};
+	let indexed = indexedSessions(missing, titles);
+	if (dedupeAliases) {
+		fillIndexedSessionCwds(indexed);
+		// All projects needs a real grouping key. For files the index hasn't reached,
+		// publish their rows as soon as their headers have been read instead of guessing
+		// where the hyphens in e.g. `--work-design-system--` used to be slashes.
+		indexed = indexed.filter(row => row.cwd);
+	}
+	let start = 0;
+	while (!visible.length && !indexed.length && start < missing.length) {
+		// The standalone picker treats empty initial rows as an empty scope.
+		// Read enough recent files to populate the viewport, not the whole directory.
+		const end = Math.min(start + SESSION_LIST_MAX_WORKERS, missing.length);
+		await scan(start, end);
+		start = end;
+	}
+	if (start === missing.length) return settledListing(finish());
+	for (const row of visible) indexed.push(row);
+	return { sessions: indexed.sort(compareNewestFirst), complete: scan(start, missing.length).then(finish) };
 }
 
 /**
@@ -893,38 +1234,30 @@ async function pickerListing(
  * session is never {@link isEmptySession} and each id gets one row, so the
  * rows are a subset of the full scan's.
  */
-async function indexedSessions(files: readonly string[], titles: ReadonlyMap<string, string>): Promise<SessionInfo[]> {
-	if (titles.size === 0) return [];
-	const titled = new Map<string, { file: string; title: string }>();
-	for (const file of files) {
+function indexedSessions(files: readonly StatedSessionFile[], titles: ReadonlyMap<string, string>): SessionInfo[] {
+	const sessions: SessionInfo[] = [];
+	if (!titles.size) return sessions;
+	const seen = new Set<string>();
+	for (const { file, stat } of files) {
 		const id = sessionIdFromSessionPath(file);
-		if (!id || titled.has(id)) continue;
+		if (!id || seen.has(id)) continue;
 		const title = sanitizeSessionName(titles.get(id));
-		if (title) titled.set(id, { file, title });
+		if (!title) continue;
+		seen.add(id);
+		sessions.push({
+			path: file,
+			id,
+			cwd: "",
+			title,
+			created: sessionCreatedFromSessionPath(file) ?? stat.mtime,
+			modified: stat.mtime,
+			messageCount: 0,
+			size: stat.size,
+			firstMessage: "",
+			allMessagesText: "",
+		});
 	}
-	const sessions = await Promise.all(
-		Array.from(titled, async ([id, { file, title }]): Promise<SessionInfo | undefined> => {
-			let stat: fs.Stats;
-			try {
-				stat = await fs.promises.stat(file);
-			} catch {
-				return undefined;
-			}
-			return {
-				path: file,
-				id,
-				cwd: "",
-				title,
-				created: sessionCreatedFromSessionPath(file) ?? stat.mtime,
-				modified: stat.mtime,
-				messageCount: 0,
-				size: stat.size,
-				firstMessage: "",
-				allMessagesText: "",
-			};
-		}),
-	);
-	return sessions.filter(session => session !== undefined).sort(compareNewestFirst);
+	return sessions;
 }
 
 /**
@@ -934,13 +1267,15 @@ async function indexedSessions(files: readonly string[], titles: ReadonlyMap<str
 function indexScannedTitles(sessions: readonly SessionInfo[], indexed: ReadonlyMap<string, string>): void {
 	const changed = new Map<string, string>();
 	for (const session of sessions) {
+		// Indexed titles become picker rows without a header read.
+		if (isForeignSession(session)) continue;
 		const title = sanitizeSessionName(session.title);
 		if (title && indexed.get(session.id) !== title) changed.set(session.id, title);
 	}
 	recordSessionTitles(changed);
 }
 
-/** Most recent session with resumable content, skipping 0-turn empties. Exported for testing. */
+/** Most recent terminal session with resumable content, skipping 0-turn empties and foreign sessions. Exported for testing. */
 export async function findMostRecentNonEmptySession(
 	sessionDir: string,
 	storage: SessionStorage = new FileSessionStorage(),
@@ -949,7 +1284,7 @@ export async function findMostRecentNonEmptySession(
 	// prefix, so a transcript whose first assistant record starts past the
 	// prefix is never skipped.
 	const sessions = await scanSessionDir(sessionDir, storage, true);
-	return sessions.find(session => !isEmptySession(session))?.path ?? null;
+	return sessions.find(session => !isForeignSession(session) && !isEmptySession(session))?.path ?? null;
 }
 
 /** Exported for testing */
@@ -958,7 +1293,7 @@ export async function findMostRecentSession(
 	storage: SessionStorage = new FileSessionStorage(),
 ): Promise<string | null> {
 	const sessions = await scanSessionDir(sessionDir, storage, false);
-	return sessions[0]?.path ?? null;
+	return sessions.find(session => !isForeignSession(session))?.path ?? null;
 }
 
 /** Where the conversation of a resumed session file went on (see {@link findSessionContinuation}). */
@@ -1039,7 +1374,7 @@ async function lastActivity(session: SessionInfo, storage: SessionStorage): Prom
 		let reachedHeader = false;
 		for (let i = lines.length - 1; i >= 0 && !reachedHeader; i--) {
 			const line = lines[i];
-			// Same cheap rejection as deriveSessionStatus: blank lines and the leading partial fragment.
+			// Same cheap rejection as deriveSessionTail: blank lines and the leading partial fragment.
 			if (line.charCodeAt(0) !== 123) continue;
 			let entry: {
 				type?: unknown;
@@ -1092,7 +1427,7 @@ async function holdsEntry(file: string, id: string, storage: SessionStorage): Pr
  * (`2026-10-26T18-29-27-740Z_…`, the ISO time with `:` and `.` replaced);
  * `undefined` for any other name.
  */
-function parseSessionFileName(file: string): { createdAt: number; id: string } | undefined {
+export function parseSessionFileName(file: string): { createdAt: number; id: string } | undefined {
 	const match = /^(\d{4}-\d{2}-\d{2}T\d{2})-(\d{2})-(\d{2})-(\d{3})Z_(.+)\.jsonl$/.exec(path.basename(file));
 	if (!match) return undefined;
 	const createdAt = Date.parse(`${match[1]}:${match[2]}:${match[3]}.${match[4]}Z`);
@@ -1185,7 +1520,9 @@ export async function findSessionContinuation(
 	let newestTime = newest ? (await activityOf(newest)).time : Number.NEGATIVE_INFINITY;
 	for (const copy of copies) {
 		const { time } = await activityOf(copy);
-		if (time <= newestTime) continue;
+		// Each copy after the first holds its parent's newest turn, so a copy whose last
+		// turn landed in the same millisecond still went on from it and wins the tie.
+		if (time < newestTime) continue;
 		newest = copy;
 		newestTime = time;
 	}
@@ -1254,7 +1591,7 @@ async function findUnlistedSessionContinuation(
 ): Promise<SessionContinuation | undefined> {
 	const prefix = idPrefix.toLowerCase();
 	if (!/^[\w-]+$/.test(prefix)) return undefined;
-	const localDir = sessionDir ?? computeDefaultSessionDir(cwd, storage);
+	const localDir = sessionDir ?? (await computeDefaultSessionDirAsync(cwd, storage));
 	const globalToo = !sessionDir || options.allowGlobalFallback === true;
 	for (const scope of globalToo ? ["local", "global"] : ["local"]) {
 		const files =
@@ -1386,13 +1723,50 @@ async function continuationsAfter(
 		return name !== undefined && name.createdAt >= after && path.resolve(file) !== self;
 	});
 	const continuations = new Map<string, SessionInfo[]>();
-	for (const session of await collectSessionsFromFiles(later, storage, false)) {
+	const linked = await filterContinuationFiles(later, storage);
+	for (const session of await collectSessionsFromFiles(linked, storage, false)) {
 		if (!session.continuationOf) continue;
 		const siblings = continuations.get(session.continuationOf);
 		if (siblings) siblings.push(session);
 		else continuations.set(session.continuationOf, [session]);
 	}
 	return continuations;
+}
+
+/**
+ * The files among `files` whose header names a session in `continuationOf`.
+ * Reads only the prefix {@link scanSessionFile} takes the header from, never
+ * the rest of the file. A file found not to continue anything is cached under
+ * its stat identity.
+ */
+async function filterContinuationFiles(files: string[], storage: SessionStorage): Promise<string[]> {
+	const cache = getSessionScanCache(storage);
+	const continues = async (file: string): Promise<boolean> => {
+		let stat: SessionStorageStat;
+		try {
+			stat = storage.statSync(file);
+		} catch {
+			return false;
+		}
+		for (const key of [`h\0${file}`, `s\0${file}`, `c\0${file}`]) {
+			const cached = cache.get(key);
+			if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+				return cached.info?.continuationOf !== undefined;
+			}
+		}
+		let content: string;
+		try {
+			[content] = await storage.readTextSlices(file, SESSION_LIST_PREFIX_BYTES, 0);
+		} catch {
+			return false;
+		}
+		const header = parseSessionListHeader(content, parseJsonlLenient<Record<string, unknown>>(content));
+		if (header?.continuationOf !== undefined) return true;
+		cache.set(`c\0${file}`, { mtimeMs: stat.mtimeMs, size: stat.size, info: undefined });
+		return false;
+	};
+	const keep = await mapSessionFiles(files, continues);
+	return files.filter((_, i) => keep[i]);
 }
 
 /** {@link lastActivity}, read once per session file. */
@@ -1437,21 +1811,34 @@ function sessionIdFromSessionPath(file: string): string | undefined {
  * (removed between the scan and this call) is kept as it is: it was listed a
  * moment ago.
  */
-async function dedupeRealPaths(files: readonly string[]): Promise<string[]> {
-	const seen = new Set<string>();
-	const out: string[] = [];
-	for (const file of files) {
-		let key: string;
-		try {
-			key = await fs.promises.realpath(file);
-		} catch {
-			key = path.resolve(file);
+async function resolveStableRealPath(file: string, realDirs: Map<string, Promise<string>>): Promise<string> {
+	try {
+		const linkStat = await fs.promises.lstat(file);
+		if (linkStat.isSymbolicLink()) return await fs.promises.realpath(file);
+		// Resolve the parent directory, not the file itself: on macOS F_GETPATH on a
+		// hardlink can return a sibling hardlink's path when both are probed concurrently.
+		const dir = path.dirname(file);
+		let realDir = realDirs.get(dir);
+		if (!realDir) {
+			realDir = fs.promises.realpath(dir).catch(() => path.resolve(dir));
+			realDirs.set(dir, realDir);
 		}
-		if (seen.has(key)) continue;
-		seen.add(key);
-		out.push(file);
+		return path.join(await realDir, path.basename(file));
+	} catch {
+		return path.resolve(file);
 	}
-	return out;
+}
+
+async function dedupeRealPaths(files: readonly string[]): Promise<string[]> {
+	const realDirs = new Map<string, Promise<string>>();
+	// Resolved concurrently: one realpath after another dominates a listing of every project.
+	const keys = await Promise.all(files.map(file => resolveStableRealPath(file, realDirs)));
+	const seen = new Set<string>();
+	return files.filter((_, index) => {
+		if (seen.has(keys[index])) return false;
+		seen.add(keys[index]);
+		return true;
+	});
 }
 
 /**
@@ -1477,28 +1864,26 @@ async function scanBucketFiles(root: string, pattern: string): Promise<string[]>
 		if (isEnoent(err) || isEnotdir(err)) return [];
 		throw err;
 	}
-	const out: string[] = [];
-	for (const entry of entries) {
-		if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
-		const dir = path.join(root, entry.name);
-		const bucketStart = out.length;
-		try {
-			for await (const name of new Bun.Glob(pattern).scan({ cwd: dir, followSymlinks: true })) {
-				out.push(path.join(dir, name));
+	const glob = new Bun.Glob(pattern);
+	// Buckets scan concurrently: thousands of project directories listed one
+	// after another dominate every cross-project listing.
+	const buckets = await Promise.all(
+		entries.map(async entry => {
+			if (entry.isSymbolicLink() || !entry.isDirectory()) return [];
+			const dir = path.join(root, entry.name);
+			try {
+				return await Array.fromAsync(glob.scan({ cwd: dir, followSymlinks: true }), name => path.join(dir, name));
+			} catch (err) {
+				if (isEnoent(err) || isEacces(err) || hasFsCode(err, "EPERM") || isEnotdir(err)) return [];
+				throw err;
 			}
-		} catch (err) {
-			if (isEnoent(err) || isEacces(err) || hasFsCode(err, "EPERM") || isEnotdir(err)) {
-				out.length = bucketStart;
-				continue;
-			}
-			throw err;
-		}
-	}
-	return out;
+		}),
+	);
+	return buckets.flat();
 }
 
 /** A session file with its stat identity, before any content scan. */
-interface StatedSessionFile {
+export interface StatedSessionFile {
 	file: string;
 	stat: SessionStorageStat;
 }
@@ -1513,47 +1898,68 @@ async function newestSessionFiles(
 	pattern: string,
 	storage: SessionStorage,
 ): Promise<StatedSessionFile[]> {
+	// A pattern that crosses buckets (`*/*.jsonl`) is scanned bucket by
+	// bucket, so a symlinked bucket is skipped rather than followed; a
+	// pattern within one directory has no bucket level to bound.
+	const slash = pattern.lastIndexOf("/");
 	let files: string[];
 	try {
-		if (storage instanceof FileSessionStorage) {
-			// A pattern that crosses buckets (`*/*.jsonl`) is scanned bucket by
-			// bucket, so a symlinked bucket is skipped rather than followed; a
-			// pattern within one directory has no bucket level to bound.
-			const slash = pattern.lastIndexOf("/");
-			files =
-				slash >= 0
-					? await dedupeRealPaths(await scanBucketFiles(root, pattern.slice(slash + 1)))
-					: await Array.fromAsync(new Bun.Glob(pattern).scan({ cwd: root, followSymlinks: true }), name =>
-							path.join(root, name),
-						);
-		} else {
-			files = storage.listFilesSync(root, pattern);
+		if (!(storage instanceof FileSessionStorage)) files = storage.listFilesSync(root, pattern);
+		else if (slash >= 0) files = await scanBucketFiles(root, pattern.slice(slash + 1));
+		else {
+			files = await Array.fromAsync(new Bun.Glob(pattern).scan({ cwd: root, followSymlinks: true }), name =>
+				path.join(root, name),
+			);
 		}
 	} catch {
 		return [];
 	}
-	const stated: StatedSessionFile[] = [];
-	if (storage instanceof FileSessionStorage) {
-		const stats = await Promise.all(
-			files.map(async file => {
-				try {
-					return { file, stat: await fs.promises.stat(file) };
-				} catch {
-					return undefined;
-				}
-			}),
-		);
-		for (const entry of stats) {
-			if (entry) stated.push(entry);
-		}
-	} else {
-		for (const file of files) {
+	if (slash >= 0 && storage instanceof FileSessionStorage) files = await dedupeRealPaths(files);
+	return statNewestFirst(files, storage);
+}
+
+/** `files` with their stats, newest mtime first; a file gone before its stat is dropped. */
+async function statNewestFirst(
+	files: readonly string[],
+	storage?: SessionStorage,
+	dedupeAliases = false,
+): Promise<StatedSessionFile[]> {
+	if (storage && !(storage instanceof FileSessionStorage)) {
+		const stated: StatedSessionFile[] = [];
+		for (const file of dedupeAliases ? await dedupeRealPaths(files) : files) {
 			try {
 				stated.push({ file, stat: storage.statSync(file) });
 			} catch {}
 		}
+		return stated.sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs);
 	}
-	return stated.sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs);
+	const stated = await mapSessionFiles(files, file =>
+		fs.promises.stat(file).then(
+			stat => ({ file, stat }),
+			() => undefined,
+		),
+	);
+	let found = stated.filter(entry => entry !== undefined);
+	if (dedupeAliases) {
+		// Symlinks to the same transcript stat to the same inode. Resolve only
+		// those candidates, not every path on every all-projects open. Inodes
+		// alone cannot dedupe: distinct hardlinks keep their own realpaths.
+		const firstByInode = new Map<number, string>();
+		const candidates = new Set<string>();
+		for (const { file, stat } of found) {
+			const first = firstByInode.get(stat.ino);
+			if (first === undefined) firstByInode.set(stat.ino, file);
+			else {
+				candidates.add(first);
+				candidates.add(file);
+			}
+		}
+		if (candidates.size) {
+			for (const retained of await dedupeRealPaths([...candidates])) candidates.delete(retained);
+			found = found.filter(({ file }) => !candidates.has(file));
+		}
+	}
+	return found.sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs);
 }
 
 /** Header-level {@link SessionInfo} with status for one session file; undefined when unreadable or not a session. */
@@ -1569,6 +1975,15 @@ export interface RecentSessionsQuery {
 	sessionDir?: string;
 	/** Root holding one directory per project. Default: {@link getSessionsDir}. */
 	sessionsRoot?: string;
+	/**
+	 * Exactly these session files, one name per transcript, sparing the
+	 * directory scan; `sessionDir` and `sessionsRoot` are ignored.
+	 */
+	files?: readonly string[];
+	/** Only sessions whose activity, from creation to last write, overlaps this window. */
+	window?: TimeWindow;
+	/** Only sessions this client started (header `origin.client`); see {@link isForeignSession}. */
+	origin?: SessionClient;
 }
 
 /**
@@ -1579,16 +1994,53 @@ export interface RecentSessionsQuery {
  */
 export async function listRecentSessions(query: RecentSessionsQuery): Promise<SessionInfo[]> {
 	const storage = new FileSessionStorage();
-	const files = query.sessionDir
-		? await newestSessionFiles(query.sessionDir, "*.jsonl", storage)
-		: await newestSessionFiles(query.sessionsRoot ?? getSessionsDir(), "*/*.jsonl", storage);
+	const files = query.files ? await statNewestFirst(query.files) : await listStatedSessionFiles(query);
 	const sessions: SessionInfo[] = [];
 	for (const { file, stat } of files) {
-		if (sessions.length >= query.limit) break;
+		// Newest mtime first: every later file went quiet before the window opened.
+		const since = query.window?.since;
+		if (sessions.length >= query.limit || (since !== undefined && stat.mtimeMs < since)) break;
+		// Another client's sessions are usually a few among many: rule them out on the prefix alone.
+		if (query.origin !== undefined && (await readSessionOrigin(file, storage)) !== query.origin) continue;
 		const info = await scanSessionFile(file, storage, true, stat);
-		if (info && !isEmptySession(info)) sessions.push(info);
+		if (info && !isEmptySession(info) && sessionInWindow(info, query.window)) sessions.push(info);
 	}
 	return sessions;
+}
+
+/**
+ * Top-level session files of one project directory (`sessionDir`), or of every
+ * project under `sessionsRoot` (default {@link getSessionsDir}), newest mtime
+ * first. Stat-only: never reads content.
+ */
+export function listStatedSessionFiles(where: {
+	sessionDir?: string;
+	sessionsRoot?: string;
+}): Promise<StatedSessionFile[]> {
+	const storage = new FileSessionStorage();
+	if (where.sessionDir) return newestSessionFiles(where.sessionDir, "*.jsonl", storage);
+	return newestSessionFiles(where.sessionsRoot ?? getSessionsDir(), "*/*.jsonl", storage);
+}
+
+/** Whether `info`'s activity, from creation (else last write) to last write, overlaps `window`. */
+function sessionInWindow(info: SessionInfo, window: TimeWindow | undefined): boolean {
+	const modified = info.modified.getTime();
+	const created = info.created.getTime();
+	return overlapsWindow(Number.isNaN(created) ? modified : created, modified, window);
+}
+
+/**
+ * Every top-level session file under `sessionsRoot` (subagent transcripts
+ * nested below a session are not), newest mtime first. Stat-only; unlike the
+ * session listings it skips the realpath dedupe, so a transcript linked into
+ * the root under two names is listed under each.
+ */
+export async function listSessionFiles(sessionsRoot: string = getSessionsDir()): Promise<StatedSessionFile[]> {
+	try {
+		return await statNewestFirst(await scanBucketFiles(sessionsRoot, "*.jsonl"));
+	} catch {
+		return [];
+	}
 }
 
 /** One project directory summarized from its session files. */
@@ -1601,6 +2053,14 @@ export interface ProjectSummary {
 	latest: SessionInfo;
 }
 
+/** Where {@link listRecentProjects} looks. */
+export interface RecentProjectsOptions {
+	/** Root holding one directory per project. Default: {@link getSessionsDir}. */
+	sessionsRoot?: string;
+	/** Only sessions active within this window count: a project's `sessionCount` counts files written since `since`. */
+	window?: TimeWindow;
+}
+
 /**
  * Projects by last activity, newest first. Stats every session file under
  * `sessionsRoot` but content-scans only the files needed to find each listed
@@ -1609,13 +2069,15 @@ export interface ProjectSummary {
  */
 export async function listRecentProjects(
 	limit: number,
-	sessionsRoot: string = getSessionsDir(),
+	{ sessionsRoot = getSessionsDir(), window }: RecentProjectsOptions = {},
 ): Promise<ProjectSummary[]> {
 	const storage = new FileSessionStorage();
 	// Insertion order follows the newest-first file order, so directories come
 	// out ordered by their newest session file.
 	const byDir = new Map<string, StatedSessionFile[]>();
 	for (const entry of await newestSessionFiles(sessionsRoot, "*/*.jsonl", storage)) {
+		// Newest mtime first: every later file went quiet before the window opened.
+		if (window?.since !== undefined && entry.stat.mtimeMs < window.since) break;
 		const dir = path.dirname(entry.file);
 		const files = byDir.get(dir);
 		if (files) files.push(entry);
@@ -1627,7 +2089,7 @@ export async function listRecentProjects(
 		if (projects.length >= limit) break;
 		for (const { file, stat } of files) {
 			const info = await scanSessionFile(file, storage, true, stat);
-			if (!info || isEmptySession(info)) continue;
+			if (!info || isEmptySession(info) || !sessionInWindow(info, window)) continue;
 			if (info.cwd && !listed.has(info.cwd)) {
 				listed.add(info.cwd);
 				projects.push({ cwd: info.cwd, sessionCount: files.length, latest: info });
@@ -1649,6 +2111,50 @@ export async function findSessionFiles(idPrefix: string, sessionsRoot: string = 
 	const files = await dedupeRealPaths(await scanBucketFiles(sessionsRoot, `*_${idPrefix}*.jsonl`));
 	// `*_` can also match an underscore inside an id; keep true id-prefix matches only.
 	return files.filter(file => sessionIdFromSessionPath(file)?.startsWith(idPrefix));
+}
+
+/** The one form a caller-chosen session id may take: a lowercase UUID. */
+const SESSION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/** A caller-chosen id for a new session that is not a lowercase UUID, or that a session already carries. */
+export class SessionIdError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "SessionIdError";
+	}
+}
+
+/**
+ * Fail unless `sessionId` is a lowercase UUID. Lookups that may also create the session check it first, so an id
+ * prefix never opens another session.
+ * @throws SessionIdError naming the malformed id.
+ */
+export function assertSessionIdFormat(sessionId: string): void {
+	if (!SESSION_ID_RE.test(sessionId)) {
+		throw new SessionIdError(`Session id ${JSON.stringify(sessionId)} is not a lowercase UUID.`);
+	}
+}
+
+/**
+ * Decide whether to resume an exact caller-chosen id or create it. Check the named directory before scanning
+ * all project buckets; `resume` controls which hits may be opened, never where collisions are rejected.
+ * @throws SessionIdError for a malformed id, a saved session outside the allowed scope, or an unwritten live session.
+ */
+export async function resolveExplicitSessionId(
+	sessionId: string,
+	options: { sessionDir?: string; resume: "never" | "local" | "global" },
+	storage: SessionStorage = new FileSessionStorage(),
+): Promise<"resume" | "create"> {
+	assertSessionIdFormat(sessionId);
+	const { sessionDir, resume } = options;
+	if (sessionDir !== undefined && storage.listFilesSync(sessionDir, `*_${sessionId}.jsonl`).length > 0) {
+		if (resume !== "never") return "resume";
+	} else if ((await findSessionFiles(sessionId)).some(file => sessionIdFromSessionPath(file) === sessionId)) {
+		if (resume === "global") return "resume";
+	} else if (isSessionLeaseHeld(sessionId) !== true) {
+		return "create";
+	}
+	throw new SessionIdError(`Session id ${sessionId} is already in use.`);
 }
 
 /**
@@ -1679,7 +2185,7 @@ export async function getRecentSessions(
 			continue;
 		}
 		const info = await scanSessionFile(file, storage, true, stat);
-		if (!info || isEmptySession(info)) continue;
+		if (!info || isForeignSession(info) || isEmptySession(info)) continue;
 		const title = sanitizeSessionName(info.title);
 		if (useIndex && title && info.id) recordSessionTitle(info.id, title);
 		recent.push({ path: file, name: sessionDisplayName(info), timeAgo: formatTimeAgo(info.modified) });
@@ -1718,6 +2224,11 @@ function isSessionStorage(value: SessionStorage | ResolveResumableSessionOptions
 	return "listFilesSync" in value;
 }
 
+/**
+ * The session a resume key (an id, id prefix, or file name prefix) names: first in `sessionDir` (else `cwd`'s
+ * default session directory), then, without `sessionDir` or with `allowGlobalFallback`, in every project directory.
+ * An explicit key also opens {@link isForeignSession}s, which the listings hide.
+ */
 export async function resolveResumableSession(
 	sessionArg: string,
 	cwd: string,
@@ -1727,8 +2238,8 @@ export async function resolveResumableSession(
 ): Promise<ResolvedSessionMatch | undefined> {
 	const storage = isSessionStorage(storageOrOptions) ? storageOrOptions : new FileSessionStorage();
 	const resolvedOptions = isSessionStorage(storageOrOptions) ? options : storageOrOptions;
-	const localSessionDir = sessionDir ?? computeDefaultSessionDir(cwd, storage);
-	const localSessions = await listSessions(localSessionDir, storage);
+	const localSessionDir = sessionDir ?? (await computeDefaultSessionDirAsync(cwd, storage));
+	const localSessions = await scanSessionDir(localSessionDir, storage, true);
 	const localMatch = localSessions.find(session => sessionMatchesResumeArg(session, sessionArg));
 	if (localMatch) {
 		return { session: localMatch, scope: "local" };
@@ -1738,7 +2249,7 @@ export async function resolveResumableSession(
 		return undefined;
 	}
 
-	const globalSessions = await listAllSessions(storage);
+	const globalSessions = await scanAllSessions(storage);
 	const globalMatch = globalSessions.find(session => sessionMatchesResumeArg(session, sessionArg));
 	if (!globalMatch) {
 		return undefined;

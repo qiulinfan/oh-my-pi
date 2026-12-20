@@ -14,16 +14,16 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { logger, parseFrontmatter } from "@oh-my-pi/pi-utils";
-import { type ConfiguredThinkingLevel, parseCliThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import type { Args } from "../cli/args";
 import { cfgAgentPreset } from "../session/settings";
+import { parseCliThinkingLevel } from "../thinking/levels";
+import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import { findAllNearestProjectConfigDirs, getConfigDirs } from "../config";
 import { parseArrayOrCSV, parseBoolean } from "../discovery/helpers";
 import { type ApprovalMode, isApprovalMode } from "../tools/approval";
 import { normalizeToolNames } from "../tools/builtin-names";
 import type { Settings } from "./settings";
 
-const PRESET_CONFIG_SOURCE = ".omp";
 const PRESET_NAME_PATTERN = /^[a-zA-Z][\w-]*$/;
 
 /** Whether `value` can name a preset: a letter, then letters, digits, `-` or `_`. */
@@ -100,11 +100,9 @@ export function parseAgentPreset(filePath: string, content: string, source: Agen
 
 function presetDirs(cwd: string): Array<{ dir: string; source: AgentPreset["source"] }> {
 	const dirs: Array<{ dir: string; source: AgentPreset["source"] }> = [];
-	const project = findAllNearestProjectConfigDirs("presets", path.resolve(cwd)).find(
-		entry => entry.source === PRESET_CONFIG_SOURCE,
-	);
+	const project = findAllNearestProjectConfigDirs("presets", path.resolve(cwd))[0];
 	if (project) dirs.push({ dir: project.path, source: "project" });
-	const user = getConfigDirs("presets", { project: false }).find(entry => entry.source === PRESET_CONFIG_SOURCE);
+	const user = getConfigDirs("presets", { project: false })[0];
 	if (user) dirs.push({ dir: user.path, source: "user" });
 	return dirs;
 }

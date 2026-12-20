@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import { ProcessTerminal } from "@oh-my-pi/pi-tui/terminal";
+import { createTerminalDriver } from "@oh-my-pi/pi-tui/driver/index";
 import { postmortem, setTerminalHeadless } from "@oh-my-pi/pi-utils";
 
 // On Windows omp cannot send itself SIGHUP. When its terminal went away there (stdin
@@ -21,7 +21,7 @@ function restoreProperty(target: object, key: string, descriptor: PropertyDescri
 	delete (target as Record<string, unknown>)[key];
 }
 
-describe("ProcessTerminal disconnect on Windows", () => {
+describe("terminal driver disconnect on Windows", () => {
 	let previousHeadless: boolean;
 
 	beforeEach(() => {
@@ -56,13 +56,11 @@ describe("ProcessTerminal disconnect on Windows", () => {
 		}) as typeof process.emit);
 		const quit = vi.spyOn(postmortem, "quit").mockResolvedValue();
 
-		const terminal = new ProcessTerminal();
-		terminal.start(
-			() => {},
-			() => {},
-			() => terminal.stop(), // what the app wires as onDisconnect
-		);
+		const driver = createTerminalDriver();
+		void driver.start();
+		// `start` registers the stdin listeners before its first await.
 		process.stdin.emit("end");
+		driver.stop();
 
 		expect(hangups).toEqual(["SIGHUP"]);
 		expect(quit).not.toHaveBeenCalled();

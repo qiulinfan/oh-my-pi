@@ -3,7 +3,7 @@
  * checkpoints show files changed since that message. Shared by the transcript
  * rewind selector (Esc-Esc, `/rewind`, `/branch`) and `/tree`.
  */
-import { replaceTabs } from "@oh-my-pi/pi-tui/render/render-utils";
+import { replaceTabs } from "../../utils/text-width";
 import type { FileRestorePlan } from "../../session/file-checkpoints";
 import { formatPathRelativeToCwd } from "../../tools/path-utils";
 import type { InteractiveModeContext } from "../types";

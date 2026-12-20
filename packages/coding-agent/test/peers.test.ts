@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { Agent, AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { IpcConnection } from "@oh-my-pi/pi-natives";
-import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
+import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { PeerHost } from "@oh-my-pi/pi-coding-agent/peers/host";
 import { listPeers, PEER_REGISTRY_VERSION, shortSessionId } from "@oh-my-pi/pi-coding-agent/peers/registry";

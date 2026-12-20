@@ -3,7 +3,8 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fetchForkBuild, FORK_REPO } from "../src/cli/fork-release";
-import { downloadVerifiedBinary, replaceBinaryForUpdate } from "../src/cli/update-cli";
+import { downloadBuildFile } from "../src/cli/build-service";
+import { replaceBinaryForUpdate } from "../src/cli/update-cli";
 import type { Fetch } from "../src/cli/build-service";
 
 async function executable(file: string, version: string): Promise<void> {
@@ -60,11 +61,11 @@ test.skipIf(process.platform !== "win32")(
 				throw new Error("Unexpected update URL");
 			};
 			const build = await fetchForkBuild({ fetchImpl });
-			await downloadVerifiedBinary({
+			await downloadBuildFile({
 				url: build.download,
 				targetPath: temp,
-				expectedSize: bytes.length,
-				expectedDigest: `sha256:${digest}`,
+				size: bytes.length,
+				sha256: digest,
 				fetchImpl,
 			});
 			const verify = async (expected: string) => {

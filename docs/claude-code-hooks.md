@@ -13,7 +13,6 @@ The `hooks` object is read from these files, in this order:
 
 | Source | Read when |
 | --- | --- |
-| `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`) | the user-level `claude` source is opted in (`enabledProviders`, or `CLAUDE_CONFIG_DIR` is set), the same rule as every other `~/.claude` input |
 | `<cwd>/.claude/settings.json` | always, unless the `claude` provider is disabled |
 | `<cwd>/.claude/settings.local.json` | always, unless the `claude` provider is disabled |
 | `<plugin>/hooks/hooks.json`, and the `hooks` field of `<plugin>/.claude-plugin/plugin.json` (a path, a list of paths, or an inline object) | for each Claude Code plugin omp already discovers (installed registries and `--plugin-dir`), with the same user/project gating as other plugin content |

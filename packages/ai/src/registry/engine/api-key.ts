@@ -9,6 +9,7 @@ import {
 	validateAnthropicCompatibleApiKey,
 	validateApiKeyAgainstModelsEndpoint,
 	validateOpenAICompatibleApiKey,
+	validateSystemOneApiKey,
 } from "../api-key-validation";
 import type { OAuthController } from "../oauth/types";
 import { loadHeadersHook } from "./common";
@@ -46,19 +47,34 @@ async function runValidation(
 			return;
 		case "models-endpoint": {
 			const envBase = validate.baseUrlEnv ? $env[validate.baseUrlEnv]?.trim() : undefined;
-			const modelsUrl = envBase
-				? `${envBase.replace(/\/+$/, "")}${validate.baseUrlPath ?? "/models"}`
-				: validate.url;
+			const base = envBase?.replace(/\/+$/, "");
+			const normalizedBase =
+				base && validate.baseUrlAppend && !base.endsWith(validate.baseUrlAppend)
+					? `${base}${validate.baseUrlAppend}`
+					: base;
+			const modelsUrl = normalizedBase ? `${normalizedBase}${validate.baseUrlPath ?? "/models"}` : validate.url;
 			const headers = validate.headersHook ? (await loadHeadersHook(validate.headersHook))() : undefined;
 			await validateApiKeyAgainstModelsEndpoint({
 				provider,
 				apiKey,
 				modelsUrl,
+				model: validate.model,
 				headers,
 				signal: options.signal,
 				fetch: options.fetch,
 			});
+			return;
 		}
+		case "systemone":
+			await validateSystemOneApiKey({
+				provider,
+				apiKey,
+				url: validate.url,
+				model: validate.model,
+				signal: options.signal,
+				fetch: options.fetch,
+			});
+			return;
 	}
 }
 

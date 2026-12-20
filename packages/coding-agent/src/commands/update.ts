@@ -6,7 +6,7 @@ import { Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { updateHelp as commandHelp } from "../cli/command-help";
 import * as pluginCli from "../cli/plugin-cli";
 import * as updateCli from "../cli/update-cli";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { initTheme } from "../ui/theme/service";
 
 export default class Update extends Command {
 	static description = commandHelp.description;
@@ -24,7 +24,7 @@ export default class Update extends Command {
 
 	async run(): Promise<void> {
 		const { flags } = await this.parse(Update);
-		await initTheme();
+		initTheme();
 		if (flags.plugins) {
 			await pluginCli.runPluginCommand({ action: "upgrade", args: [], flags: flags.check ? { dryRun: true } : {} });
 		} else {

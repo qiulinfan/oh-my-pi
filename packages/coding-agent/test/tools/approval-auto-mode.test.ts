@@ -134,6 +134,8 @@ describe("auto approval mode through the tool wrapper", () => {
 				getContextUsage: () => undefined,
 				compact: async () => {},
 				getSystemPrompt: () => [],
+				getSkills: () => [],
+				setSkillHidden: async () => {},
 			},
 			undefined,
 			{ select } as unknown as ExtensionUIContext,

@@ -2,7 +2,7 @@
 export interface TerminalProcess {
 	pid: number;
 	exitCode: number | null;
-	signalCode: NodeJS.Signals | null;
+	signalCode: NodeJS.Signals | number | null;
 	exited: Promise<number>;
 	terminal?: {
 		readonly closed: boolean;

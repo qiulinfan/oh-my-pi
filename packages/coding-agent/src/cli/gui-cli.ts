@@ -3,7 +3,7 @@
  * from this process until interrupted.
  */
 import type { FileLockHandle } from "@oh-my-pi/pi-utils";
-import { formatKeyHint } from "@oh-my-pi/pi-tui/key-hint-format";
+import { formatKeyHint } from "../ui/keys/hints";
 import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
 import {
 	acquireGuiLease,

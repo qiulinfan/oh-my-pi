@@ -72,7 +72,6 @@ describe("agent presets", () => {
 	/** Builds a session the way `omp --preset reader <flags>` does. */
 	async function createPresetSession(flags: string[]) {
 		const settings = Settings.isolated({
-			"async.enabled": false,
 			"task.isolation.enabled": false,
 			"advisor.enabled": false,
 			"compaction.enabled": false,
@@ -107,7 +106,7 @@ describe("agent presets", () => {
 			};
 			check();
 			// A rebuild rediscovers context files; the user-level one must stay out.
-			await session.refreshBaseSystemPrompt();
+			await session.proposeHeadRefresh();
 			check();
 			expect(session.skills.map(skill => skill.name)).toEqual(["paper-reading"]);
 		} finally {

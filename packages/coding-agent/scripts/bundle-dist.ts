@@ -3,6 +3,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEnoent } from "@oh-my-pi/pi-utils";
+import { embeddedRelayExtensionFiles } from "./embed-relay-extension";
 import { buildDocsIndexPayload } from "./generate-docs-index";
 import { createJsonParsePlugin } from "./json-parse-plugin";
 import { createLegacyPiVirtualModulePlugin } from "./legacy-pi-virtual-module";
@@ -116,6 +117,8 @@ export async function bundleDist(outDir: string = defaultOutDir): Promise<void> 
 			// Entries land flat in dist/: the GUI's HTML import would otherwise keep its path
 			// relative to this package (dist/_.._/_.._/gui/index.html).
 			naming: { entry: "[name].[ext]" },
+			// Also refreshes `src/.../extension.generated.json`, which SDK consumers of `src` read.
+			files: await embeddedRelayExtensionFiles(),
 			plugins: [createJsonParsePlugin(), await createLegacyPiVirtualModulePlugin(), inlineNativeNoticesPlugin],
 			external: [...ALWAYS_EXTERNAL, ...RUNTIME_EXTERNAL],
 			define: {

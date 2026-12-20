@@ -13,6 +13,7 @@ import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
 import { readLines, TempDir, tryAcquireFileLock } from "@oh-my-pi/pi-utils";
 import { processStartToken } from "../src/utils/process-identity";
 import { tryAcquireSessionLease } from "../src/session/session-storage";
+import { IsolatedDaemon } from "./fixtures/daemon-harness";
 
 const cliEntry = path.join(import.meta.dir, "..", "src", "cli.ts");
 
@@ -149,8 +150,9 @@ class GuiFixture {
 			HOME: this.home,
 			USERPROFILE: this.home,
 			OMP_GUI_RUNTIME_DIR: this.runtimeDir,
-			// The session-lease directory of this test process (session-storage exports it under bun test).
-			PI_TEST_SESSION_OWNERS_DIR: process.env.PI_TEST_SESSION_OWNERS_DIR,
+			// Session leases live in the daemon: a test that isolates one shares it with the servers it starts.
+			OMP_DAEMON_DIR: process.env.OMP_DAEMON_DIR,
+			OMP_DAEMON_TCP: process.env.OMP_DAEMON_TCP,
 			NO_COLOR: "1",
 		};
 	}
@@ -1417,6 +1419,7 @@ describe("omp gui: resume dedupe", () => {
 	}, 30_000);
 
 	test("a session held by another process is waited for, then refused", async () => {
+		await using daemon = await IsolatedDaemon.running();
 		const gui = await setup();
 		const served = await gui.start();
 		const { file, id } = await writeSessionFixture(gui.project, gui.project);

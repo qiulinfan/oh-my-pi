@@ -17,6 +17,7 @@ import { truncate } from "@oh-my-pi/pi-utils";
 import { hasNativeJudge, judgeNatively, type NativeJudgmentDeps } from "../judgment";
 import questionFile from "../prompts/judge/auto-parallel.json" with { type: "json" };
 import { cleanTinyMessage } from "../tiny/message-preproc";
+import guide from "./judge-guide.md" with { type: "text" };
 
 const QUESTIONS = judgeQuestions(questionFile);
 
@@ -169,12 +170,16 @@ export function planFromAnswers(items: string[], answers: Readonly<Record<string
  */
 export async function planParallel(request: string, deps: NativeJudgmentDeps): Promise<ParallelPlan | undefined> {
 	const items = segmentRequest(request).map(item => truncate(cleanTinyMessage(item), MAX_ITEM_CHARS));
-	if (items.length < 2 || items.length > MAX_ITEMS || !hasNativeJudge(deps.settings, deps.registry)) return undefined;
+	if (items.length < 2 || items.length > MAX_ITEMS || !hasNativeJudge(deps.settings, deps.registry, deps.sessionModel))
+		return undefined;
 	const { answers } = await judgeNatively(
 		"auto-parallel",
 		{
-			// `[n]` before each item, its continuation lines indented under it.
-			state: { request: items.map((item, n) => `[${n + 1}] ${item.replaceAll("\n", "\n    ")}`).join("\n") },
+			state: {
+				guide,
+				// `[n]` before each item, its continuation lines indented under it.
+				request: items.map((item, n) => `[${n + 1}] ${item.replaceAll("\n", "\n    ")}`).join("\n"),
+			},
 			questions: buildQuestions(items.length),
 		},
 		deps,

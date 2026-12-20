@@ -26,7 +26,7 @@
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { VersionUpdate } from "@oh-my-pi/pi-tui/prompt/welcome";
+import type { VersionUpdate } from "../modes/view-model/prompt/welcome";
 import {
 	getUpdateStateDir,
 	isEnoent,
@@ -38,7 +38,7 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { BUILD_COMMIT, forkBuildLabel } from "./fork-release";
 import type { Subprocess } from "bun";
-import { spawnDetached } from "../subprocess/shared-worker";
+import { spawnDetached } from "../subprocess/detached";
 import { resolveWorkerSpawnCmd, workerEnvFromParent } from "../subprocess/worker-client";
 import { canSelfUpdate, installUpdate, type UpdateOutcome, type UpdateProgress } from "./update-cli";
 import { AUTO_UPDATE_WORKER_ARG } from "./worker-selectors";
@@ -117,12 +117,20 @@ function optionalString(value: unknown): string | undefined {
 	return typeof value === "string" ? value : undefined;
 }
 
-/** Parse a status file; undefined when malformed (e.g. read mid-write). */
-function parseState(text: string): AutoUpdateState | undefined {
+function optionalNumber(value: unknown): number | undefined {
+	return typeof value === "number" ? value : undefined;
+}
+
+/** The status file; undefined when absent, malformed, or unreadable while the worker rewrites it. */
+async function readState(file: string): Promise<AutoUpdateState | undefined> {
 	let value: unknown;
 	try {
-		value = JSON.parse(text);
-	} catch {
+		// node:fs rather than Bun.file: on Windows a rejected Bun.file read holds no loop handle (#13470).
+		value = JSON.parse(await fs.readFile(file, "utf8"));
+	} catch (err) {
+		if (!isEnoent(err) && !(err instanceof SyntaxError)) {
+			logger.debug("auto-update: status file unreadable", { file, error: String(err) });
+		}
 		return undefined;
 	}
 	if (!isRecord(value) || !isPhase(value.phase) || typeof value.at !== "number") return undefined;
@@ -130,22 +138,11 @@ function parseState(text: string): AutoUpdateState | undefined {
 		phase: value.phase,
 		target: optionalString(value.target),
 		version: optionalString(value.version),
-		received: typeof value.received === "number" ? value.received : undefined,
-		total: typeof value.total === "number" ? value.total : undefined,
+		received: optionalNumber(value.received),
+		total: optionalNumber(value.total),
 		error: optionalString(value.error),
 		at: value.at,
 	};
-}
-
-/** The status file; undefined when absent, or unreadable while the worker rewrites it. */
-async function readState(file: string): Promise<AutoUpdateState | undefined> {
-	try {
-		// node:fs rather than Bun.file: on Windows a rejected Bun.file read holds no loop handle (#13470).
-		return parseState(await fs.readFile(file, "utf8"));
-	} catch (err) {
-		if (!isEnoent(err)) logger.debug("auto-update: status file unreadable", { file, error: String(err) });
-		return undefined;
-	}
 }
 
 /** What the welcome banner shows for a worker's `state`; null when nothing (no update, or no version to name). */
@@ -224,20 +221,19 @@ export async function runAutoUpdate(check: Promise<string | undefined>, sinks?: 
 	}
 }
 
-/** A worker this launch spawned, with the build label its check offered. */
-interface SpawnedWorker {
-	target: string;
-	worker: Subprocess;
-}
-
 /**
  * Mirror the running worker's status into `sinks` until its lock is free (and
  * the worker this launch spawned, if any, has exited), then show how the run
  * ended. A run that ended without a final status (killed, crashed) shows as
  * failed; a failure also gets the startup notice, since the banner may have
- * scrolled into history or be hidden (`startup.quiet`).
+ * scrolled into history or be hidden (`startup.quiet`). `spawned` is the worker
+ * this launch started, with the version its check offered.
  */
-async function follow(file: string, sinks: AutoUpdateSinks, spawned?: SpawnedWorker): Promise<void> {
+async function follow(
+	file: string,
+	sinks: AutoUpdateSinks,
+	spawned?: { target: string; worker: Subprocess },
+): Promise<void> {
 	const since = Date.now();
 	let exited = spawned === undefined;
 	void spawned?.worker.exited.then(() => {
@@ -280,41 +276,6 @@ async function follow(file: string, sinks: AutoUpdateSinks, spawned?: SpawnedWor
 	if (outcome?.phase === "failed") sinks.notify(outcome.version);
 }
 
-/** Serialized status writes with download progress throttled; only the lock holder makes them. */
-class StatusWriter {
-	#queue: Promise<void> = Promise.resolve();
-	#phase: AutoUpdatePhase | undefined;
-	#writtenAt = 0;
-	/** Version the install reported last, kept for a failure that names none. */
-	version: string | undefined;
-
-	constructor(
-		private readonly file: string,
-		private readonly target: string | undefined,
-	) {}
-
-	put(update: StateUpdate): Promise<void> {
-		const state: AutoUpdateState = { ...update, target: this.target, at: Date.now() };
-		this.#phase = state.phase;
-		this.#writtenAt = state.at;
-		const text = JSON.stringify(state);
-		this.#queue = this.#queue
-			.then(() => Bun.write(this.file, text))
-			.then(
-				() => {},
-				err => logger.warn("auto-update: status write failed", { error: String(err) }),
-			);
-		return this.#queue;
-	}
-
-	progress(progress: UpdateProgress): void {
-		this.version = progress.version;
-		const complete = progress.phase === "downloading" && progress.received >= progress.total;
-		if (progress.phase === this.#phase && !complete && Date.now() - this.#writtenAt < PROGRESS_WRITE_MS) return;
-		void this.put(progress);
-	}
-}
-
 /** The final status for `outcome`. An install was already verified: the swap checks what the new binary reports and rolls back otherwise. */
 function settle(outcome: UpdateOutcome): StateUpdate {
 	switch (outcome.kind) {
@@ -340,9 +301,34 @@ export async function runAutoUpdateWorker(): Promise<never> {
 	if (!lock) process.exit(0);
 	// Launches open the log for appending; the run that owns the lock starts it afresh.
 	await fs.truncate(logPath(), 0).catch(() => {});
-	const writer = new StatusWriter(file, process.env[TARGET_ENV] || undefined);
+	const target = process.env[TARGET_ENV] || undefined;
+	let queue = Promise.resolve();
+	let writtenPhase: AutoUpdatePhase | undefined;
+	let writtenAt = 0;
+	/** Version the install reported last, kept for a failure that names none. */
+	let version: string | undefined;
+	/** Serialized status writes; only the lock holder makes them. */
+	const put = (update: StateUpdate): Promise<void> => {
+		writtenPhase = update.phase;
+		writtenAt = Date.now();
+		const text = JSON.stringify({ ...update, target, at: writtenAt } satisfies AutoUpdateState);
+		queue = queue
+			.then(() => Bun.write(file, text))
+			.then(
+				() => {},
+				err => logger.warn("auto-update: status write failed", { error: String(err) }),
+			);
+		return queue;
+	};
+	/** Download progress is throttled within a phase, except the completing write. */
+	const onProgress = (progress: UpdateProgress): void => {
+		version = progress.version;
+		const complete = progress.phase === "downloading" && progress.received >= progress.total;
+		if (progress.phase === writtenPhase && !complete && Date.now() - writtenAt < PROGRESS_WRITE_MS) return;
+		void put(progress);
+	};
 	const finish = async (update: StateUpdate): Promise<never> => {
-		await writer.put(update);
+		await put(update);
 		// stdout is the worker log (`auto-update.log`), after `omp update`'s own output.
 		console.log(["auto-update:", update.phase, update.version, update.error].filter(Boolean).join(" "));
 		lock.release();
@@ -351,18 +337,16 @@ export async function runAutoUpdateWorker(): Promise<never> {
 	const deadline = setTimeout(() => {
 		void finish({
 			phase: "failed",
-			version: writer.version,
+			version,
 			error: `gave up after ${WORKER_DEADLINE_MS / 60_000} minutes`,
 		});
 	}, WORKER_DEADLINE_MS);
-	await writer.put({ phase: "checking" });
+	await put({ phase: "checking" });
 	let final: StateUpdate;
 	try {
-		final = settle(
-			await installUpdate({ force: false, check: false, onProgress: progress => writer.progress(progress) }),
-		);
+		final = settle(await installUpdate({ force: false, check: false, onProgress }));
 	} catch (err) {
-		final = { phase: "failed", version: writer.version, error: err instanceof Error ? err.message : String(err) };
+		final = { phase: "failed", version, error: err instanceof Error ? err.message : String(err) };
 	}
 	clearTimeout(deadline);
 	return finish(final);

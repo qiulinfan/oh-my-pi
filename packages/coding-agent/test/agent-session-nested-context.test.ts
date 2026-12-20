@@ -110,7 +110,7 @@ describe("nested context files", () => {
 			sessionManager: SessionManager.inMemory(root),
 			authStorage,
 			modelRegistry,
-			settings: Settings.isolated({ "compaction.enabled": false, "tools.xdev": false, ...settings }),
+			settings: Settings.isolated({ "compaction.enabled": false, ...settings }),
 			model,
 			disableExtensionDiscovery: true,
 			skills: [],

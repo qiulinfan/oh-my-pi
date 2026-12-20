@@ -4,21 +4,26 @@ import { bindEffects } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import { cfgDisplayWorkDetail } from "@oh-my-pi/pi-coding-agent/modes/settings";
-import { ToolExecutionComponent } from "@oh-my-pi/pi-tui/chat/tool-execution";
-import { getWorkDetail, setWorkDetail } from "@oh-my-pi/pi-tui/chat/work-detail";
-import { WorkDetailSelectorComponent } from "@oh-my-pi/pi-tui/overlays/work-detail-selector";
-import { Container } from "@oh-my-pi/pi-tui";
-import type { DescribeContext } from "@oh-my-pi/pi-tui/native/node";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { getWorkDetail, setWorkDetail } from "@oh-my-pi/pi-coding-agent/session/transcript/work-detail";
+import { createRoot, type UiNode, untrack } from "@oh-my-pi/pi-tui";
+import { bubbleEvent, pathTo } from "@oh-my-pi/pi-tui/dispatch";
+import { ToolBlock, ToolCall } from "../src/ui/transcript/tool-block";
+import { initTheme } from "../src/ui/theme/service";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
 
 const releases: (() => void)[] = [];
 
-/** A TSP surface that draws data-first tool rows (omp gui). */
-const cx: DescribeContext = { cols: 100, reduceMotion: false, dark: true, supports: () => true, feature: () => true };
+function findPicker(node: UiNode): UiNode {
+	if (node.kind === "picker") return node;
+	for (const child of node.children()) {
+		const found = findPicker(child);
+		if (found.kind === "picker") return found;
+	}
+	return node;
+}
 
-beforeAll(async () => {
-	await initTheme(false);
+beforeAll(() => {
+	initTheme();
 });
 
 afterEach(() => {
@@ -45,34 +50,31 @@ describe("--work-detail", () => {
 describe("display.workDetail", () => {
 	it("re-describes existing tool rows when the session's mode changes", () => {
 		const settings = boundSettings();
-		const ui = { requestRender: () => {}, requestComponentRender: () => {}, resetDisplay: () => {} };
-		const tool = new ToolExecutionComponent("write", { path: "a.ts", content: "x\ny" }, {}, undefined, ui);
-		try {
-			expect(tool.describe(cx).p).toMatchObject({ status: "pending", collapsed: false });
-			// What `--work-detail compact` and the composer chip do: a runtime override.
-			cfgDisplayWorkDetail.override(settings, "compact");
-			expect(tool.describe(cx).p).toMatchObject({ collapsed: true, preview: "none" });
-		} finally {
-			tool.dispose();
-		}
+		const call = new ToolCall({ id: "call-1", name: "write", args: { path: "a.ts", content: "x\ny" } });
+		createRoot(dispose => {
+			const node = ToolBlock({ call }) as UiNode;
+			try {
+				expect(untrack(node.props)).toMatchObject({ status: "pending", collapsed: false });
+				// What `--work-detail compact` and the composer chip do: a runtime override.
+				cfgDisplayWorkDetail.override(settings, "compact");
+				expect(untrack(node.props)).toMatchObject({ collapsed: true, preview: "none" });
+			} finally {
+				dispose();
+			}
+		});
 	});
 
 	it("applies a composer-picker choice to this session only; a /settings choice then takes over", () => {
 		const settings = boundSettings();
-		const editorContainer = new Container();
-		const ctx = createInteractiveModeContext({
-			settings,
-			editorContainer,
-			ui: { getFocused: () => null, setFocus: () => {}, requestRender: () => {} },
-		});
+		const ctx = createInteractiveModeContext({ settings });
 		const controller = new SelectorController(ctx);
 
 		controller.showWorkDetailSelector();
-		const picker = editorContainer.children[0];
-		expect(picker).toBeInstanceOf(WorkDetailSelectorComponent);
-		const list = (picker as WorkDetailSelectorComponent).getSelectList();
-		list.setSelectedIndex(0);
-		list.onSelect?.({ value: "compact", label: "compact" });
+		const view = (ctx.showEditorAreaDialog as unknown as { mock: { results: { value: { node: UiNode } }[] } }).mock
+			.results[0]?.value.node;
+		if (!view) throw new Error("Expected the work-detail picker to be shown");
+		// Activating a row (Enter, a click) picks it.
+		bubbleEvent(pathTo([view], findPicker(view)), { type: "activate", key: "picker", item: "compact" });
 		expect(getWorkDetail()).toBe("compact");
 		expect(cfgDisplayWorkDetail.provenance(settings)).toBe("runtime");
 
